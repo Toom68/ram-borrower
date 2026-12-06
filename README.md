@@ -73,6 +73,8 @@ give permission with `start --lender-ok`. Screenshots stay on the upstairs PC in
   the worker's terminal up in this PC's Orca window.
 - `borrow.mjs diff <job>` shows a worker's commits and changed files so far, read from its
   worktree downstairs.
+- `borrow.mjs release <job>` closes a finished lender worker's session. Orca keeps it open
+  after it reports, and it holds RAM downstairs until released.
 - Code arrives upstairs when the worker pushes and you `fetch` the branch. There is no
   live file sync.
 - `borrow.mjs doctor` checks the link: round-trip time, whether a remote terminal's output

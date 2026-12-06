@@ -50,6 +50,7 @@ borrow.mjs start --spec "<task>"          # or --spec-file <file|->; starts one 
 borrow.mjs probe [--fresh]                # screenshot the lender twice, 10 s apart: is someone using it?
 borrow.mjs peek [<job>] [--follow] [--open]  # a worker's output; --follow streams it, --open shows it in Orca
 borrow.mjs diff [<job>] [--full]          # a worker's code changes so far, read live from its worktree
+borrow.mjs release [<job>...]             # close a finished lender worker's session to free the lender's RAM
 borrow.mjs doctor                         # check the link: latency, live streaming, screenshot check
 borrow.mjs fetch <branch> [--merge]       # bring a lender worker's pushed branch here
 borrow.mjs jobs                           # recent starts and where they went
@@ -112,6 +113,12 @@ files are not synced here live.
 5. For a lender job, the report names a branch. Run `fetch <branch>` to get it here and
    review the diff. Merge only when the user wants it (`--merge`). Local jobs are already
    in this repo.
+6. Then run `release <job>` for each finished lender job. Orca keeps a lender worker's
+   session open after it reports, and it holds about 1.5 GB of the lender's RAM until
+   released. Skip this only if the user wants to keep talking to that worker.
+7. The report can also arrive as a "Rejected worker_done" message (seen with mismatched
+   Orca versions on the two PCs). The body is still the worker's real report. Check
+   `orca orchestration worker-show --dispatch <id>`: `succeeded` means the job finished.
 
 If `start` fails, do not rerun it for the same task. Read `failedStage` in the printed
 receipt and load the orchestration reference `references/recovery-and-cleanup.md`.

@@ -591,7 +591,9 @@ function cmdStart() {
       spec = remoteSpec(task, repo, base, cfg);
       // No --base-branch: the lender's clone may not have fetched a new branch yet, so the
       // worker fetches and moves to origin/<base> itself (see remoteSpec).
-      ws.push('--on', cfg.environment, '--worktree', worktreeMode, '--repo', `id:${remote.repo.id}`, '--name', name);
+      // Always top-level on the lender: new-child nests under the caller's workspace, which
+      // only exists on this PC, so Orca refuses it ("no workspace on this server").
+      ws.push('--on', cfg.environment, '--worktree', 'new-top-level', '--repo', `id:${remote.repo.id}`, '--name', name);
       Object.assign(job, { repo: repo.key, localRepo: repo.root, base, cloneArgs: remote.cloneArgs });
     } catch (e) {
       failJob(e);
@@ -629,7 +631,7 @@ function cmdStart() {
     dispatchId: deepPick(receipt, ['dispatch_id', 'dispatchId']),
     taskId: deepPick(receipt, ['task_id', 'taskId']),
     runId: deepPick(receipt, ['run_id', 'runId']),
-    worktree: deepPick(receipt, ['worktreeId', 'worktree_id', 'worktreePath']),
+    worktree: deepPick(receipt, ['workspace', 'worktreeId', 'worktree_id', 'worktreePath']),
     branch: deepPick(receipt, ['branch', 'branchName']),
   });
 
@@ -643,7 +645,9 @@ function cmdStart() {
     receipt,
     next: 'End your turn now. Orca wakes you with the worker_done report. ' +
       `Watch it any time with: borrow.mjs peek ${job.id} (add --follow to stream${d.where === 'remote' ? ', borrow.mjs diff ' + job.id + ' for its code so far' : ''}). ` +
-      (d.where === 'remote' ? 'When it reports, bring code changes here with: borrow.mjs fetch <branch from the report>' : 'Its branch is already in this repo.'),
+      (d.where === 'remote'
+        ? `When it reports, bring code changes here with: borrow.mjs fetch <branch from the report>, then free its RAM on ${cfg.environment} with: borrow.mjs release ${job.id}`
+        : 'Its branch is already in this repo.'),
   };
   console.log(JSON.stringify(out, null, 2));
 }
@@ -700,6 +704,25 @@ function cmdPeek() {
     cursor = r.cursor || cursor;
   }
   console.log(`--- worker ${r.status.worker}`);
+}
+
+// Lender workers run in a new top-level worktree, which Orca keeps open after worker_done, so
+// their agent session would keep holding the lender's RAM. Release closes that terminal.
+function cmdRelease() {
+  const refs = args._.length ? args._ : [findJob().id];
+  for (const ref of refs) {
+    const job = findJob(ref);
+    try {
+      const r = orca(['orchestration', 'worker-release', '--dispatch', job.dispatchId]);
+      if (job.id) {
+        const jobs = readJson(JOBS_FILE, []).map((j) => (j.id === job.id ? { ...j, state: 'released' } : j));
+        writeJson(JOBS_FILE, jobs);
+      }
+      console.log(`${job.id || job.dispatchId}: ${r.state}${r.processAction ? ` (${r.processAction})` : ''}`);
+    } catch (e) {
+      console.log(`${job.id || job.dispatchId}: ${e.message}`);
+    }
+  }
 }
 
 function cmdDiff() {
@@ -810,6 +833,7 @@ const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low 
   borrow.mjs probe [--fresh] [--json]       screenshot the lender twice, 10 s apart: is anyone using it?
   borrow.mjs peek [<job>] [--follow] [--open] [--limit 60]   a worker's output, live (--open shows it in Orca)
   borrow.mjs diff [<job>] [--full]          a worker's code changes so far, read from its worktree
+  borrow.mjs release [<job>...]             close a finished lender worker's session to free its RAM
   borrow.mjs doctor [--json]                check the link to the lender: latency, live streaming, probe
   borrow.mjs fetch <branch> [--merge] [--path <repo>]
   borrow.mjs jobs [--limit 10] [--json]
@@ -823,7 +847,7 @@ config: ${CONFIG_FILE}`;
 
 try {
   ({ status: cmdStatus, pair: cmdPair, start: cmdStart, run: cmdStart, fetch: cmdFetch, jobs: cmdJobs, config: cmdConfig,
-    probe: cmdProbe, peek: cmdPeek, diff: cmdDiff, doctor: cmdDoctor }[cmd]
+    probe: cmdProbe, peek: cmdPeek, diff: cmdDiff, doctor: cmdDoctor, release: cmdRelease }[cmd]
     || (() => console.log(HELP)))();
 } catch (e) {
   fail(e.message);
