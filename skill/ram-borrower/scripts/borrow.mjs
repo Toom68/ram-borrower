@@ -19,19 +19,26 @@ const GB = 1024 ** 3;
 const HOME = process.env.RAM_BORROWER_HOME || path.join(os.homedir(), '.config', 'ram-borrower');
 const CONFIG_FILE = path.join(HOME, 'config.json');
 const JOBS_FILE = path.join(HOME, 'jobs.json');
+const LOCK_FILE = path.join(HOME, 'placement.lock');
 const DEFAULTS = {
   environment: 'downstairs', // saved Orca environment name of the lender PC
   remoteDir: null, // absolute folder on the lender where repos get cloned
   agent: 'devin',
+  prefer: 'remote', // remote | local | balance: where auto sends work while both PCs have room
   minFreeGB: 3, // keep at least this much RAM free on a machine after an agent starts...
   minFreePct: 15, // ...and at least this percentage of its total RAM
-  agentGB: 2, // RAM one agent session is expected to grow to
-  rampMinutes: 3, // agents started this recently may not show their full RAM yet, so reserve agentGB for them
+  agentGB: 'auto', // RAM one agent grows to; 'auto' measures running agents (fallback 2)
+  agentCommitGB: 'auto', // Windows commit one agent uses; 'auto' measures running agents (fallback 3)
+  commitReserveGB: 4, // commit headroom to keep on this PC (only measurable locally)
+  maxAgentsLocal: null, // optional hard cap on agent sessions on this PC
+  maxAgentsRemote: null, // optional hard cap on agent sessions on the lender
+  rampMinutes: 3, // agents started this recently may not show their full RAM yet, so reserve for them
 };
+const AGENT_SESSION_MIN_GB = 0.3; // Orca sessions using less than this are plain shells, not agents
 
 // ---------- args ----------
 
-const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help']);
+const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help', 'force']);
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -60,7 +67,29 @@ function readJson(file, dflt) {
 }
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n');
+  fs.renameSync(tmp, file);
+}
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Cross-process lock so "pick a machine + reserve the slot" is atomic across parallel starts.
+function withLock(fn, timeoutMs = 120000) {
+  fs.mkdirSync(HOME, { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  let fd;
+  while (fd === undefined) {
+    try { fd = fs.openSync(LOCK_FILE, 'wx'); } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(LOCK_FILE).mtimeMs > 3 * 60000) fs.rmSync(LOCK_FILE, { force: true }); } catch {}
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${LOCK_FILE} (another start is placing a worker)`);
+      sleep(250 + Math.random() * 250);
+    }
+  }
+  try { fs.writeSync(fd, String(process.pid)); return fn(); } finally {
+    fs.closeSync(fd);
+    fs.rmSync(LOCK_FILE, { force: true });
+  }
 }
 const config = () => ({ ...DEFAULTS, ...readJson(CONFIG_FILE, {}) });
 const saveConfig = (patch) => writeJson(CONFIG_FILE, { ...readJson(CONFIG_FILE, {}), ...patch });
@@ -125,28 +154,55 @@ function deepPick(obj, names, seen = new Set()) {
 
 // ---------- memory + placement ----------
 
+const r1 = (n) => +n.toFixed(1);
+const p75 = (xs) => xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * 0.75))] : null;
+
+// Windows commit charge is not in `orca diagnostics memory`; CIM has it (locale-independent).
+function localCommit() {
+  if (process.platform !== 'win32') return null;
+  const r = spawnSync('powershell', ['-NoProfile', '-Command',
+    'Get-CimInstance Win32_OperatingSystem | Select-Object FreeVirtualMemory,TotalVirtualMemorySize | ConvertTo-Json -Compress'],
+  { encoding: 'utf8', timeout: 15000 });
+  try {
+    const o = JSON.parse(r.stdout);
+    return { commitFreeGB: r1((o.FreeVirtualMemory * 1024) / GB), commitLimitGB: r1((o.TotalVirtualMemorySize * 1024) / GB) };
+  } catch { return null; }
+}
+
 function hostMemory(environment) {
   const res = orca(['diagnostics', 'memory', ...(environment ? ['--environment', environment] : [])], environment ? 30000 : 20000);
   const h = res.host || {};
   const total = h.totalMemory || 0;
   const available = h.availableMemory ?? h.freeMemory ?? 0;
+  const agents = (res.worktrees || []).flatMap((w) => w.sessions || []).filter((s) => (s.memory || 0) / GB >= AGENT_SESSION_MIN_GB);
   return {
-    totalGB: +(total / GB).toFixed(1),
-    availableGB: +(available / GB).toFixed(1),
-    usedPct: Math.round(h.memoryUsagePercent ?? (total ? 100 * (1 - available / total) : 0)),
+    totalGB: r1(total / GB),
+    availableGB: r1(available / GB),
     availablePct: total ? Math.round((100 * available) / total) : 0,
-    orcaAgentsGB: +((res.totalMemory || 0) / GB).toFixed(1),
+    agents: agents.length,
+    agentRamP75GB: agents.length ? r1(p75(agents.map((s) => s.memory)) / GB) : null,
+    agentCommitP75GB: agents.length ? r1(p75(agents.map((s) => s.privateMemory || s.memory)) / GB) : null,
+    ...(environment ? {} : localCommit()),
   };
 }
 
-// How many more agents a machine can take: RAM that is free now, minus what recently
-// started agents are still growing into, minus the floor we keep free, in agentGB steps.
-function withSlots(m, cfg, recentStarts) {
+// Per-agent cost: configured number, else measured from running agents (this host, then the
+// other host), else a default.
+function agentCost(cfg, m, other) {
+  const pick = (setting, key, dflt) => (typeof setting === 'number' ? setting : m?.[key] ?? other?.[key] ?? dflt);
+  return { ramGB: Math.max(0.5, pick(cfg.agentGB, 'agentRamP75GB', 2)), commitGB: Math.max(0.5, pick(cfg.agentCommitGB, 'agentCommitP75GB', 3)) };
+}
+
+// How many more agents a host can take: the tightest of free RAM, free commit (when known)
+// and the optional agent cap, after reserving for agents that are still starting.
+function withSlots(m, cfg, recentStarts, cost, maxAgents) {
   if (!m) return m;
-  const reservedGB = recentStarts * cfg.agentGB;
   const floorGB = Math.max(cfg.minFreeGB, (cfg.minFreePct / 100) * m.totalGB);
-  const slots = Math.max(0, Math.floor((m.availableGB - reservedGB - floorGB) / cfg.agentGB));
-  return { ...m, recentStarts, reservedGB, floorGB: +floorGB.toFixed(1), slots };
+  const limits = { ram: Math.floor((m.availableGB - recentStarts * cost.ramGB - floorGB) / cost.ramGB) };
+  if (m.commitFreeGB != null) limits.commit = Math.floor((m.commitFreeGB - recentStarts * cost.commitGB - cfg.commitReserveGB) / cost.commitGB);
+  if (maxAgents != null) limits.cap = maxAgents - m.agents - recentStarts;
+  const [limitedBy, n] = Object.entries(limits).sort((a, b) => a[1] - b[1])[0];
+  return { ...m, recentStarts, floorGB: r1(floorGB), cost, limits, limitedBy, slots: Math.max(0, n) };
 }
 
 function recentStarts(cfg) {
@@ -158,35 +214,40 @@ function recentStarts(cfg) {
   };
 }
 
-function decide(cfg, where = 'auto') {
+// Picks a host. Returns { where, slotsAvailable, ... }; slotsAvailable=false means the chosen
+// host is full and the caller must not start unless forced.
+function decide(cfg, where = 'auto', { remoteBlocked = null } = {}) {
   const recent = recentStarts(cfg);
-  const local = withSlots(hostMemory(), cfg, recent.local);
-  if (where === 'local') return { where: 'local', local, reason: 'requested --where local' };
-
-  let remote = null, remoteError = null;
-  try { remote = withSlots(hostMemory(cfg.environment), cfg, recent.remote); } catch (e) {
-    remoteError = /Unknown Orca server/i.test(e.message)
-      ? `not paired yet; run setup-lender.ps1 on that PC, then borrow.mjs pair "<code>"`
-      : e.message.replace(/^orca diagnostics memory --environment:\s*/, '');
+  const localRaw = hostMemory();
+  let remoteRaw = null, remoteError = null;
+  if (where !== 'local') {
+    try { remoteRaw = hostMemory(cfg.environment); } catch (e) {
+      remoteError = /Unknown Orca server/i.test(e.message)
+        ? `not paired yet; run setup-lender.ps1 on that PC, then borrow.mjs pair "<code>"`
+        : e.message.replace(/^orca diagnostics memory --environment:\s*/, '');
+    }
   }
+  const local = withSlots(localRaw, cfg, recent.local, agentCost(cfg, localRaw, remoteRaw), cfg.maxAgentsLocal);
+  const remote = withSlots(remoteRaw, cfg, recent.remote, agentCost(cfg, remoteRaw, localRaw), cfg.maxAgentsRemote);
+  const base = { local, remote, remoteError };
+  const slotText = (m) => `${m.slots} slot(s) (limited by ${m.limitedBy}), ${m.availableGB} GB free${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`;
+  const pickHost = (w, reason) => ({ ...base, where: w, reason, slotsAvailable: (w === 'local' ? local : remote).slots > 0 });
 
+  if (where === 'local') return pickHost('local', 'requested --where local');
   if (where === 'remote') {
     if (!remote) throw new Error(`"${cfg.environment}" is not reachable: ${remoteError}`);
-    return { where: 'remote', local, remote, reason: 'requested --where remote' };
+    if (remoteBlocked) throw new Error(remoteBlocked);
+    return pickHost('remote', 'requested --where remote');
   }
-  const slotText = (m) => `${m.slots} slot(s), ${m.availableGB} GB free${m.recentStarts ? `, ${m.recentStarts} agent(s) still starting` : ''}`;
-  if (!remote)
-    return { where: 'local', local, remote, remoteError,
-      reason: `"${cfg.environment}" is unreachable (${remoteError}); this PC has ${slotText(local)}`,
-      warning: local.slots ? undefined : 'this PC is also full; another agent here may make it swap' };
-  if (local.slots === 0 && remote.slots === 0)
-    return { where: remote.availableGB - remote.reservedGB > local.availableGB - local.reservedGB ? 'remote' : 'local', local, remote,
-      reason: `both PCs are full (this PC ${slotText(local)}; ${cfg.environment} ${slotText(remote)}); picked the one with more headroom`,
-      warning: 'both PCs are at capacity; consider waiting for an agent to finish or closing idle ones (clean skill)' };
-  // Fill this PC first (no clone/push round trip), then send the overflow downstairs.
-  if (local.slots > 0)
-    return { where: 'local', local, remote, reason: `this PC still has ${slotText(local)}` };
-  return { where: 'remote', local, remote, reason: `this PC is full (${slotText(local)}); ${cfg.environment} has ${slotText(remote)}` };
+  const remoteUsable = remote && !remoteBlocked;
+  const remoteWhyNot = !remote ? `"${cfg.environment}" is unreachable (${remoteError})` : remoteBlocked;
+  if (!remoteUsable) return pickHost('local', `${remoteWhyNot}; this PC has ${slotText(local)}`);
+  const order = cfg.prefer === 'local' ? ['local', 'remote']
+    : cfg.prefer === 'balance' ? (local.slots >= remote.slots ? ['local', 'remote'] : ['remote', 'local'])
+      : ['remote', 'local'];
+  const both = `this PC ${slotText(local)}; ${cfg.environment} ${slotText(remote)}`;
+  const w = order.find((h) => (h === 'local' ? local : remote).slots > 0);
+  return w ? pickHost(w, `prefer=${cfg.prefer}; ${both}`) : pickHost(order[0], `both PCs are full (${both})`);
 }
 
 // ---------- remote repo resolution ----------
@@ -264,19 +325,22 @@ Notes from ram-borrower: commit your changes on your current branch when you fin
 
 function printMem(label, m) {
   if (!m) return console.log(`${label.padEnd(12)} unreachable`);
-  console.log(`${label.padEnd(12)} ${String(m.slots ?? '?').padStart(2)} more agent(s)   ${m.availableGB} / ${m.totalGB} GB free (${m.availablePct}%), Orca + agents using ${m.orcaAgentsGB} GB${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`);
+  const commit = m.commitFreeGB != null ? `, commit ${m.commitFreeGB} / ${m.commitLimitGB} GB free` : '';
+  console.log(`${label.padEnd(12)} ${String(m.slots ?? '?').padStart(2)} more agent(s) (limited by ${m.limitedBy ?? '?'})   ` +
+    `RAM ${m.availableGB} / ${m.totalGB} GB free${commit}; ${m.agents} agent(s) running${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`);
+  if (m.cost) console.log(`${''.padEnd(12)} one agent counted as ${m.cost.ramGB} GB RAM / ${m.cost.commitGB} GB commit`);
 }
 
 function cmdStatus() {
   const cfg = config();
   const d = decide(cfg, 'auto');
-  if (args.json) return console.log(JSON.stringify({ ok: true, environment: cfg.environment, agentGB: cfg.agentGB, ...d }));
+  if (args.json) return console.log(JSON.stringify({ ok: true, environment: cfg.environment, ...d }));
   printMem('this PC', d.local);
   printMem(cfg.environment, d.remote);
   if (d.remoteError) console.log(`             (${d.remoteError})`);
-  console.log(`\nnext agent goes to: ${d.where === 'remote' ? cfg.environment : 'this PC'}. ${d.reason}`);
-  if (d.warning) console.log(`warning: ${d.warning}`);
-  console.log(`(one agent counted as ${cfg.agentGB} GB; change with: borrow.mjs config --agent-gb <n>)`);
+  console.log(d.slotsAvailable
+    ? `\nnext agent goes to: ${d.where === 'remote' ? cfg.environment : 'this PC'}. ${d.reason}`
+    : `\nno room: start will refuse (or queue with --wait <min>, override with --force). ${d.reason}`);
 }
 
 function cmdPair() {
@@ -301,11 +365,15 @@ function cmdPair() {
 function cmdConfig() {
   const patch = {};
   for (const k of ['environment', 'agent']) if (args[k]) patch[k] = args[k];
+  if (args.prefer) {
+    if (!['remote', 'local', 'balance'].includes(args.prefer)) fail('--prefer must be remote, local or balance');
+    patch.prefer = args.prefer;
+  }
   if (args['remote-dir']) patch.remoteDir = args['remote-dir'];
-  if (args['min-free-gb']) patch.minFreeGB = Number(args['min-free-gb']);
-  if (args['min-free-pct']) patch.minFreePct = Number(args['min-free-pct']);
-  if (args['agent-gb']) patch.agentGB = Number(args['agent-gb']);
-  if (args['ramp-minutes']) patch.rampMinutes = Number(args['ramp-minutes']);
+  const num = (v) => (v === 'auto' ? 'auto' : v === 'none' ? null : Number(v));
+  const nums = { 'min-free-gb': 'minFreeGB', 'min-free-pct': 'minFreePct', 'agent-gb': 'agentGB', 'agent-commit-gb': 'agentCommitGB',
+    'commit-reserve-gb': 'commitReserveGB', 'max-agents-local': 'maxAgentsLocal', 'max-agents-remote': 'maxAgentsRemote', 'ramp-minutes': 'rampMinutes' };
+  for (const [flag, key] of Object.entries(nums)) if (args[flag] !== undefined) patch[key] = num(args[flag]);
   if (Object.keys(patch).length) saveConfig(patch);
   console.log(JSON.stringify({ file: CONFIG_FILE, ...config() }, null, 2));
 }
@@ -315,11 +383,43 @@ function cmdStart() {
   const dryRun = !!args['dry-run'];
   const task = readSpec();
   const agent = args.agent || cfg.agent;
-  const d = decide(cfg, args.where || 'auto');
   const title = (args.title || task.split('\n').find((l) => l.trim()) || 'borrowed task').trim().slice(0, 70);
   const jobId = Math.random().toString(16).slice(2, 6);
   const name = args.name || `borrow-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'task'}-${jobId}`;
   const warnings = [];
+  const job = { id: jobId, agent, title, name, state: 'starting' };
+  const saveJob = (patch) => {
+    Object.assign(job, patch);
+    const jobs = readJson(JOBS_FILE, []).filter((j) => j.id !== job.id);
+    writeJson(JOBS_FILE, [job, ...jobs].slice(0, 200));
+  };
+
+  // A repo the lender cannot clone from/push to rules the lender out before placement.
+  let remoteBlocked = null;
+  if ((args.where || 'auto') !== 'local') {
+    try { localRepo(path.resolve(args.path || process.cwd())); } catch (e) { remoteBlocked = e.message; }
+  }
+
+  // Placement and slot reservation happen under one lock, so parallel starts cannot take the
+  // same last slot. When nothing has room: refuse, or with --wait keep retrying until a slot frees.
+  const waitUntil = Date.now() + Number(args.wait || 0) * 60000;
+  let d;
+  for (;;) {
+    d = withLock(() => {
+      const pick = decide(cfg, args.where || 'auto', { remoteBlocked });
+      if ((pick.slotsAvailable || args.force) && !dryRun)
+        saveJob({ where: pick.where, ...(pick.where === 'remote' ? { environment: cfg.environment } : {}), startedAt: new Date().toISOString(), forced: !pick.slotsAvailable || undefined });
+      return pick;
+    });
+    if (d.slotsAvailable || args.force || dryRun || Date.now() >= waitUntil) break;
+    sleep(Math.min(30000, waitUntil - Date.now()));
+  }
+  if (!d.slotsAvailable && args.force) warnings.push(`forced onto a full ${d.where === 'remote' ? cfg.environment : 'PC'}; it may swap`);
+  if (!d.slotsAvailable && !args.force && !dryRun) {
+    console.log(JSON.stringify({ ok: false, atCapacity: true, decision: d,
+      next: 'Nothing started. Tell the user both PCs are full; offer to wait (start --wait <minutes>), close idle agents (clean skill), or force it (--force).' }, null, 2));
+    process.exit(3);
+  }
 
   const ws = ['orchestration', 'worker-start', '--agent', agent, '--task-title', title];
   if (args.model) ws.push('--model', args.model);
@@ -327,15 +427,7 @@ function cmdStart() {
   if (args['keep-open']) ws.push('--keep-open');
   if (args.setup) ws.push('--setup', args.setup);
 
-  let spec, job = { id: jobId, where: d.where, agent, title, name, startedAt: new Date().toISOString(), state: 'starting' };
-  if (d.where === 'remote') job.environment = cfg.environment;
-  // Record the job right after placement so parallel starts already count it against this host.
-  const saveJob = (patch) => {
-    Object.assign(job, patch);
-    const jobs = readJson(JOBS_FILE, []).filter((j) => j.id !== job.id);
-    writeJson(JOBS_FILE, [job, ...jobs].slice(0, 200));
-  };
-  if (!dryRun) saveJob({});
+  let spec;
   const failJob = (e) => { if (!dryRun) saveJob({ state: 'failed', error: e.message }); throw e; };
 
   const worktreeMode = args['top-level'] ? 'new-top-level' : 'new-child';
@@ -376,7 +468,7 @@ function cmdStart() {
 
   if (dryRun) {
     fs.unlinkSync(specFile);
-    const out = { ok: true, dryRun: true, decision: d, warnings, command: [ORCA, ...ws, '--json'], spec };
+    const out = { ok: true, dryRun: true, atCapacity: !d.slotsAvailable, decision: d, warnings, command: [ORCA, ...ws, '--json'], spec };
     return console.log(args.json ? JSON.stringify(out) : `${JSON.stringify(out, null, 2)}`);
   }
 
@@ -438,16 +530,20 @@ function cmdJobs() {
 
 const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low on RAM.
 
-  borrow.mjs status                         free RAM on both PCs and where auto would run
+  borrow.mjs status                         agent slots on both PCs and where the next one goes
   borrow.mjs pair "<orca://pair?...>" [--name downstairs] [--remote-dir <abs path on lender>]
   borrow.mjs start --spec "<task>" | --spec-file <file|->
-        [--where auto|remote|local] [--agent devin] [--model <id>] [--effort <lvl>]
+        [--where auto|remote|local] [--wait <minutes>] [--force]
+        [--agent devin] [--model <id>] [--effort <lvl>]
         [--path <repo>] [--base <branch>] [--push] [--name <worktree>] [--top-level]
         [--keep-open] [--setup run|skip|inherit] [--dry-run] [--json]
+        exits 3 with atCapacity:true (nothing started) when no PC has room
   borrow.mjs fetch <branch> [--merge] [--path <repo>]
   borrow.mjs jobs [--limit 10] [--json]
   borrow.mjs config [--environment <name>] [--agent <id>] [--remote-dir <path>]
-        [--min-free-gb 3] [--min-free-pct 15] [--agent-gb 2] [--ramp-minutes 3]
+        [--prefer remote|local|balance] [--min-free-gb 3] [--min-free-pct 15]
+        [--agent-gb auto|<n>] [--agent-commit-gb auto|<n>] [--commit-reserve-gb 4]
+        [--max-agents-local none|<n>] [--max-agents-remote none|<n>] [--ramp-minutes 3]
 
 config: ${CONFIG_FILE}`;
 

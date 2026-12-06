@@ -1,8 +1,8 @@
 # ram-borrower
 
-Run more agents at once by borrowing a second PC's RAM. An Orca skill starts agents on this
-PC while it has room. Once this PC is full, it starts them on another PC on the LAN and
-brings their results back up.
+Run more agents at once by borrowing a second PC's RAM. An Orca skill starts each agent on
+whichever PC on the LAN has room, by default the other ("lender") PC first, and brings the
+results back up. When both PCs are full it refuses or queues instead of overloading one.
 
 ```
  upstairs PC (16 GB)                               downstairs PC (32 GB)
@@ -19,17 +19,28 @@ It is a thin layer over Orca's own remote support (paired servers +
 
 ## How placement works
 
-For each machine, `orca diagnostics memory` reports free RAM. The skill turns that into
-**agent slots**:
+For each machine, `orca diagnostics memory` reports free RAM and every running agent
+session. The skill turns that into **agent slots**, the tightest of:
 
 ```
-slots = (free RAM − 2 GB × agents started in the last 3 min − reserve) / 2 GB
-reserve = max(3 GB, 15% of total RAM)
+ram    = (free RAM − reserve − starting × agentRAM) / agentRAM      reserve = max(3 GB, 15% of RAM)
+commit = (free commit − 4 GB − starting × agentCommit) / agentCommit   (this PC only, via CIM)
+cap    = maxAgents − running agents − starting                          (optional)
 ```
 
-`start` uses this PC while it has a slot, then the lender. Agents started a moment ago are
-counted before their RAM shows up, so firing off several tasks at once spreads them
-correctly. Every number can be changed with `borrow.mjs config`.
+- **Per-agent cost** (`agentRAM`, `agentCommit`) is the 75th percentile of the agents
+  already running. On this PC that was about 1.4 GB RAM and 2.8 GB commit per devin
+  session. The fallback is 2 GB / 3 GB.
+- **`starting`** is agents this skill started in the last 3 minutes, which haven't
+  reached full size yet.
+- **Atomic placement:** choosing a PC and reserving the slot happen under a lock, so
+  parallel starts can't double-book the last slot.
+- **Order:** `start` prefers the lender (`config --prefer remote|local|balance`), which
+  keeps the interactive PC responsive.
+- **When both PCs are full:** `start` exits 3 with `atCapacity: true` and nothing
+  starts. `--wait <minutes>` queues instead, and `--force` overrides.
+
+Every number can be changed with `borrow.mjs config`.
 
 ## Setup
 
@@ -81,10 +92,12 @@ node ~/.agents/skills/ram-borrower/scripts/borrow.mjs jobs
 `status` output looks like:
 
 ```
-this PC       0 more agent(s)   2.6 / 15.9 GB free (16%), Orca + agents using 4.7 GB
-downstairs    9 more agent(s)   26.0 / 31.9 GB free (81%), Orca + agents using 1.2 GB
+this PC       0 more agent(s) (limited by ram)   RAM 4.1 / 15.9 GB free, commit 30.9 / 61.9 GB free; 5 agent(s) running
+             one agent counted as 1.4 GB RAM / 2.8 GB commit
+downstairs   16 more agent(s) (limited by ram)   RAM 27.5 / 31.9 GB free; 0 agent(s) running
+             one agent counted as 1.4 GB RAM / 2.8 GB commit
 
-next agent goes to: downstairs. this PC is full (0 slot(s), 2.6 GB free); downstairs has 9 slot(s), 26.0 GB free
+next agent goes to: downstairs. prefer=remote; this PC 0 slot(s) ...; downstairs 16 slot(s) ...
 ```
 
 Lender workers clone the repo from `origin` the first time they need it, start from the

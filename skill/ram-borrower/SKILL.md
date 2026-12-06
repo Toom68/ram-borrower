@@ -1,9 +1,9 @@
 ---
 name: ram-borrower
 description: >-
-  Run more agents at once by using a second PC's RAM. Starts Orca worker agents on this PC
-  while it has room, then on a paired "lender" PC (default name "downstairs") once this
-  one is full, and gets their results back here: the worker_done report comes to your Orca
+  Run more agents at once by using a second PC's RAM. Starts Orca worker agents on a paired
+  "lender" PC (default name "downstairs") or on this PC, whichever has room, refuses or
+  queues when both are full, and gets their results back here: the worker_done report comes to your Orca
   mailbox and code comes back as a pushed git branch. Use when the user says "borrow
   RAM", "run this downstairs", "offload this agent", "this PC is out of memory/RAM", "run
   more agents in parallel", "spread these tasks across both PCs", or asks how much room
@@ -13,10 +13,17 @@ description: >-
 
 # ram-borrower
 
-Runs each task as a supervised Orca worker on whichever PC has room. Fills this PC first,
-then sends the rest to the lender PC. Placement uses the free RAM Orca reports for each
-machine, minus about 2 GB for each agent started in the last 3 minutes (those have not
-reached full size yet), minus a reserve that is always kept free.
+Runs each task as a supervised Orca worker on whichever PC has room. By default it uses
+the lender first, which keeps this interactive PC responsive (`config --prefer
+remote|local|balance`). A PC's room is counted in agent slots, and the tightest of these
+limits sets the number:
+- **free RAM:** free memory minus a reserve, divided by the RAM a running agent uses;
+- **free commit charge:** this PC only;
+- **an optional agent cap.**
+
+Per-agent cost is measured from the agents already running (75th percentile). Agents started
+in the last 3 minutes are counted as already full size. Placement and the slot reservation
+happen under one lock, so parallel starts cannot take the same last slot.
 
 ```text
 node <skill-dir>/scripts/borrow.mjs <command> [options]
@@ -28,9 +35,11 @@ agent should work in (or pass `--path <repo>`).
 ## Commands
 
 ```text
-borrow.mjs status                         # agent slots + free RAM on both PCs, where the next agent goes
+borrow.mjs status                         # agent slots on both PCs, what limits them, where the next agent goes
 borrow.mjs start --spec "<task>"          # or --spec-file <file|->; starts one worker
-      [--where auto|remote|local]         # auto (default) fills this PC, then the lender
+      [--where auto|remote|local]         # auto (default) follows config prefer (lender first)
+      [--wait <minutes>]                  # when both PCs are full, queue until a slot frees
+      [--force]                           # start even though the chosen PC is full (user asked)
       [--agent devin] [--model <id>] [--effort <lvl>]
       [--push]                            # push the current branch first so the lender sees it
       [--base <branch>] [--name <worktree>] [--top-level] [--keep-open] [--setup run|skip|inherit]
@@ -38,8 +47,11 @@ borrow.mjs start --spec "<task>"          # or --spec-file <file|->; starts one 
 borrow.mjs fetch <branch> [--merge]       # bring a lender worker's pushed branch here
 borrow.mjs jobs                           # recent starts and where they went
 borrow.mjs pair "<orca://pair?...>" [--name downstairs] [--remote-dir <abs path on lender>]
-borrow.mjs config [--agent-gb 2] [--min-free-gb 3] [--min-free-pct 15] [--remote-dir <path>] ...
+borrow.mjs config [--prefer remote|local|balance] [--agent-gb auto|<n>] [--max-agents-local none|<n>]
+      [--max-agents-remote none|<n>] [--min-free-gb 3] [--min-free-pct 15] [--remote-dir <path>] ...
 ```
+
+If no PC has room, `start` exits 3 with `atCapacity: true`, and nothing is started.
 
 ## Workflow
 
@@ -69,8 +81,10 @@ receipt and load the orchestration reference `references/recovery-and-cleanup.md
   clones it into the configured `remoteDir` on the lender.
 - `--where local` and `--where remote` override auto. Use `remote` when the user says to
   run something downstairs, and `local` when the user wants it on this PC.
-- When `status` says both PCs are full, tell the user before starting more. Offer to wait,
-  or to free memory with the `clean` skill.
+- On `atCapacity`, tell the user both PCs are full. Offer three choices: wait (`start --wait <minutes>`),
+  free memory with the `clean` skill, or `--force`. Never add `--force` or `--wait` yourself
+  unless the user asked.
+- A repo with no `origin` cannot go to the lender. Auto then uses this PC, and the reason says why.
 - Address lender workers only by Dispatch ID (`orca orchestration send --to dispatch:<id>`).
   Never use their terminal handles. A finished lender worker refuses `send`, so start new
   work for it with another `start`.
