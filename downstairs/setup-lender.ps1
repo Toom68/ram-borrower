@@ -36,8 +36,15 @@ function Ok($m)   { Write-Host "  [ok]   $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "  [warn] $m" -ForegroundColor Yellow }
 function Info($m) { Write-Host "  $m" }
 function Has($c)  { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
+# PS 5.1 turns native stderr into a terminating NativeCommandError under -ErrorAction Stop.
+# Run such calls here so a noisy CLI (e.g. orca's crashpad line) can't kill the script.
+function IgnoreErr([scriptblock]$sb) {
+  $eap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { & $sb } finally { $ErrorActionPreference = $eap }
+}
 function OrcaJson([string[]]$a) {
-  $out = & orca @a --json 2>$null | Out-String
+  $out = IgnoreErr { & orca @a --json 2>$null | Out-String }
   $i = $out.IndexOf('{')
   if ($i -lt 0) { return $null }
   try { return $out.Substring($i) | ConvertFrom-Json } catch { return $null }
@@ -49,12 +56,12 @@ Write-Host "`nram-borrower lender setup on $env:COMPUTERNAME`n" -ForegroundColor
 # 1. tools -------------------------------------------------------------------
 Write-Host 'Checking tools'
 if (-not (Has 'orca')) { throw 'orca CLI not found. Install Orca, open it once, and enable its CLI, then rerun.' }
-Ok "orca $((& orca --version 2>$null | Out-String).Trim())"
+Ok "orca $(IgnoreErr { (& orca --version 2>$null | Out-String).Trim() })"
 if (Has 'git') { Ok 'git' } else { Warn 'git not found: workers cannot clone or push. Install Git for Windows.' }
 if (Has $Agent) { Ok $Agent } else { Warn "$Agent not found. Install it and sign in (devin: ``devin auth login``), or workers will fail to start." }
 if (Has 'gh') {
-  & gh auth status *> $null
-  if ($LASTEXITCODE -eq 0) { Ok 'gh is signed in'; & gh auth setup-git *> $null }
+  IgnoreErr { & gh auth status *> $null }
+  if ($LASTEXITCODE -eq 0) { Ok 'gh is signed in'; IgnoreErr { & gh auth setup-git *> $null } }
   else { Warn 'gh is not signed in: run `gh auth login` so workers can push their branches.' }
 } else { Warn 'gh not found: make sure `git push` to GitHub works on this PC, or install GitHub CLI and run `gh auth login`.' }
 $totalGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
@@ -62,7 +69,7 @@ Ok "$totalGB GB RAM"
 
 # 2. Orca skills for workers -------------------------------------------------
 Write-Host "`nInstalling Orca's agent skills"
-& orca skills install --skill orca-cli --skill orchestration *> $null
+IgnoreErr { & orca skills install --skill orca-cli --skill orchestration *> $null }
 if ($LASTEXITCODE -eq 0) { Ok 'orca-cli, orchestration' } else { Warn 'orca skills install failed; run it yourself: orca skills install --skill orca-cli --skill orchestration' }
 
 New-Item -ItemType Directory -Force -Path $ProjectsDir | Out-Null
@@ -114,7 +121,7 @@ else {
   else { Warn "could not add it to Orca; run: orca repo add --path `"$LenderDir`" --kind folder" }
 }
 # Screenshots only work from the logged-in desktop session; check that now.
-$probeOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LenderDir 'probe.ps1') -Interval 1 2>&1 | Out-String
+$probeOut = IgnoreErr { & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LenderDir 'probe.ps1') -Interval 1 2>&1 | Out-String }
 if ($probeOut -match 'RB_PROBE_END') { Ok 'test screenshot worked' }
 else { Warn "test screenshot failed; the lender check will report 'unknown' and ask before borrowing:`n$probeOut" }
 
@@ -130,7 +137,7 @@ function Walk($o, [System.Collections.ArrayList]$strings, [System.Collections.Ar
   foreach ($p in $o.PSObject.Properties) { Walk $p.Value $strings $ports $p.Name }
 }
 $pair = OrcaJson $pairArgs
-if (-not ($pair -and $pair.ok)) { & orca @pairArgs; throw 'orca pair did not return a pairing link (see output above).' }
+if (-not ($pair -and $pair.ok)) { IgnoreErr { & orca @pairArgs }; throw 'orca pair did not return a pairing link (see output above).' }
 $strings = New-Object System.Collections.ArrayList; $ports = New-Object System.Collections.ArrayList
 Walk $pair.result $strings $ports
 $code = $strings | Where-Object { $_ -like 'orca://pair*' } | Select-Object -First 1

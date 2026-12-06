@@ -158,6 +158,7 @@ stay upstairs.
 skill/ram-borrower/SKILL.md            the skill agents read
 skill/ram-borrower/scripts/borrow.mjs  status / start / probe / peek / diff / doctor / fetch / jobs / pair / config
 downstairs/setup-lender.ps1            one-time lender setup
+downstairs/NOTES-for-agents.md         why the script wraps native calls in IgnoreErr (PS 5.1 stderr)
 downstairs/probe.ps1                   two screenshots + input/full-screen check, run on the lender
 upstairs/install.ps1                   install the skill + pair
 ```
