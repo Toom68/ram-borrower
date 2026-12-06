@@ -187,17 +187,23 @@ function hostMemory(environment) {
     availableGB: r1(available / GB),
     availablePct: total ? Math.round((100 * available) / total) : 0,
     agents: agents.length,
-    agentRamP75GB: agents.length ? r1(p75(agents.map((s) => s.memory)) / GB) : null,
-    agentCommitP75GB: agents.length ? r1(p75(agents.map((s) => s.privateMemory || s.memory)) / GB) : null,
+    ramSamples: agents.map((s) => s.memory / GB),
+    commitSamples: agents.map((s) => (s.privateMemory || s.memory) / GB),
     ...(environment ? {} : localCommit()),
   };
 }
 
-// Per-agent cost: configured number, else measured from running agents (this host, then the
-// other host), else a default.
+// Per-agent cost: configured number, else the 75th percentile of running agents on both PCs
+// (it is the same agent CLI either way), else a default. One or two sessions are too few to
+// trust (a lone idle session made the lender look like it fit 24 agents), so it needs 3.
+const MIN_COST_SAMPLES = 3;
 function agentCost(cfg, m, other) {
-  const pick = (setting, key, dflt) => (typeof setting === 'number' ? setting : m?.[key] ?? other?.[key] ?? dflt);
-  return { ramGB: Math.max(0.5, pick(cfg.agentGB, 'agentRamP75GB', 2)), commitGB: Math.max(0.5, pick(cfg.agentCommitGB, 'agentCommitP75GB', 3)) };
+  const pick = (setting, key, dflt) => {
+    if (typeof setting === 'number') return setting;
+    const samples = [...(m?.[key] || []), ...(other?.[key] || [])];
+    return samples.length >= MIN_COST_SAMPLES ? r1(p75(samples)) : dflt;
+  };
+  return { ramGB: Math.max(0.5, pick(cfg.agentGB, 'ramSamples', 2)), commitGB: Math.max(0.5, pick(cfg.agentCommitGB, 'commitSamples', 3)) };
 }
 
 // How many more agents a host can take: the tightest of free RAM, free commit (when known)
