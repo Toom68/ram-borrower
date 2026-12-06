@@ -8,8 +8,10 @@
     2. installs Orca's orca-cli + orchestration skills so workers know how to report back
     3. makes sure Orca is running (starts a headless `orca serve` if the app is closed)
     4. allows Orca's port through Windows Firewall on Private networks (needs admin)
-    5. optionally keeps the PC awake and starts Orca at logon
-    6. prints the pairing command to run on the borrowing ("upstairs") PC
+    5. sets up the lender folder workspace with probe.ps1, which the borrowing PC runs to
+       screenshot this PC (twice, 10 s apart) and check nobody is using it before borrowing
+    6. optionally keeps the PC awake and starts Orca at logon
+    7. prints the pairing command to run on the borrowing ("upstairs") PC
 
   The pairing link grants control of this PC's Orca. Copy it straight to the other PC;
   don't commit or share it.
@@ -23,6 +25,7 @@ param(
   [string]$Address,                       # LAN IP the other PC should dial; auto-detected
   [string]$Agent = 'devin',               # agent CLI the workers will use
   [string]$ProjectsDir = (Join-Path $env:USERPROFILE 'orca\projects'),
+  [string]$LenderDir = (Join-Path $env:USERPROFILE 'orca\ram-lender'),  # holds probe.ps1; registered as an Orca folder workspace
   [switch]$NoSleep,                       # stop the PC sleeping while plugged in
   [switch]$Autostart,                     # start headless Orca at logon (skip if you open the app yourself)
   [switch]$Rotate                         # replace an unused pairing offer with a fresh one
@@ -96,6 +99,25 @@ if (-not ($status -and $status.result.runtime.reachable)) {
 }
 Ok "Orca $($status.result.runtime.appVersion) is running"
 
+# 4b. lender folder + screenshot probe ----------------------------------------
+Write-Host "`nLender check (screenshots before borrowing)"
+New-Item -ItemType Directory -Force -Path $LenderDir | Out-Null
+Copy-Item -Path (Join-Path $PSScriptRoot 'probe.ps1') -Destination (Join-Path $LenderDir 'probe.ps1') -Force
+Ok "probe.ps1 copied to $LenderDir"
+$repos = OrcaJson @('repo', 'list')
+$norm = { param($p) ($p -replace '\\', '/').TrimEnd('/').ToLowerInvariant() }
+$known = $repos -and ($repos.result.repos | Where-Object { (& $norm $_.path) -eq (& $norm $LenderDir) })
+if ($known) { Ok 'already an Orca folder workspace' }
+else {
+  $added = OrcaJson @('repo', 'add', '--path', $LenderDir, '--kind', 'folder')
+  if ($added -and $added.ok) { Ok 'added to Orca as a folder workspace ("ram-lender")' }
+  else { Warn "could not add it to Orca; run: orca repo add --path `"$LenderDir`" --kind folder" }
+}
+# Screenshots only work from the logged-in desktop session; check that now.
+$probeOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LenderDir 'probe.ps1') -Interval 1 2>&1 | Out-String
+if ($probeOut -match 'RB_PROBE_END') { Ok 'test screenshot worked' }
+else { Warn "test screenshot failed; the lender check will report 'unknown' and ask before borrowing:`n$probeOut" }
+
 # 5. pairing offer -----------------------------------------------------------
 $pairArgs = @('pair', '--address', $Address)
 if ($Rotate) { $pairArgs += '--rotate' }
@@ -150,7 +172,8 @@ if ($Autostart) {
 
 # 8. next steps --------------------------------------------------------------
 Write-Host "`nDone. On the upstairs PC, from the ram-borrower repo, run:`n" -ForegroundColor Cyan
-Write-Host "  powershell -ExecutionPolicy Bypass -File upstairs\install.ps1 -PairingCode `"$code`" -RemoteDir `"$ProjectsDir`"" -ForegroundColor White
+Write-Host "  powershell -ExecutionPolicy Bypass -File upstairs\install.ps1 -PairingCode `"$code`" -RemoteDir `"$ProjectsDir`" -LenderDir `"$LenderDir`"" -ForegroundColor White
 Write-Host "`nor, if the skill is already installed there:`n"
-Write-Host "  node `"`$HOME\.agents\skills\ram-borrower\scripts\borrow.mjs`" pair `"$code`" --remote-dir `"$ProjectsDir`"" -ForegroundColor White
+Write-Host "  node `"`$HOME\.agents\skills\ram-borrower\scripts\borrow.mjs`" pair `"$code`" --remote-dir `"$ProjectsDir`" --lender-dir `"$LenderDir`"" -ForegroundColor White
+Write-Host "`nThen check the link with: node `"`$HOME\.agents\skills\ram-borrower\scripts\borrow.mjs`" doctor" -ForegroundColor White
 Write-Host "`nThe link above gives control of this PC's Orca. Don't share it or save it anywhere.`n" -ForegroundColor Yellow

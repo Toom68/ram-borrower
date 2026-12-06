@@ -33,12 +33,19 @@ const DEFAULTS = {
   maxAgentsLocal: null, // optional hard cap on agent sessions on this PC
   maxAgentsRemote: null, // optional hard cap on agent sessions on the lender
   rampMinutes: 3, // agents started this recently may not show their full RAM yet, so reserve for them
+  lenderDir: null, // Orca folder workspace on the lender holding probe.ps1 (setup-lender.ps1 prints it)
+  lenderProbe: 'probe.ps1', // probe script, relative to lenderDir
+  lenderCheck: true, // screenshot the lender before borrowing; ask the user if someone is using it
+  probeIntervalSec: 10, // seconds between the two screenshots
+  probeChangePct: 1, // more than this % of the screen changing between them = someone is using it
+  probeCacheMinutes: 5, // reuse a probe this recent instead of taking new screenshots
 };
+const PROBE_DIR = path.join(HOME, 'probe');
 const AGENT_SESSION_MIN_GB = 0.3; // Orca sessions using less than this are plain shells, not agents
 
 // ---------- args ----------
 
-const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help', 'force']);
+const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help', 'force', 'lender-ok', 'fresh', 'follow', 'open', 'no-probe']);
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -250,6 +257,101 @@ function decide(cfg, where = 'auto', { remoteBlocked = null } = {}) {
   return w ? pickHost(w, `prefer=${cfg.prefer}; ${both}`) : pickHost(order[0], `both PCs are full (${both})`);
 }
 
+// ---------- running a command on the lender (through an Orca terminal) ----------
+
+// Every line a terminal has printed, paging with cursors.
+function readTerminalAll(environment, handle) {
+  const env = environment ? ['--environment', environment] : [];
+  let cursor = '0';
+  const lines = [];
+  for (let page = 0; page < 200; page++) {
+    const t = orca(['terminal', 'read', ...env, '--terminal', handle, '--cursor', cursor, '--limit', '2000']).terminal;
+    lines.push(...(t.tail || []));
+    if (!t.limited || !t.nextCursor || t.nextCursor === t.latestCursor || t.nextCursor === cursor) break;
+    cursor = t.nextCursor;
+  }
+  return lines;
+}
+
+// Runs a PowerShell command in an Orca terminal on `environment` (null = this PC) and returns
+// the lines it printed between two markers. The markers are assembled inside PowerShell, so
+// the echoed command line never matches them. The terminal is closed afterwards.
+function runOnHost(environment, worktree, psCommand, { timeoutMs = 90000, title = 'ram-borrower' } = {}) {
+  const env = environment ? ['--environment', environment] : [];
+  const command = `Write-Output ('RB_OUT'+'_BEGIN'); ${psCommand}; Write-Output ('RB_OUT'+'_END')`;
+  const create = (shell) => orca(['terminal', 'create', ...env, '--worktree', worktree, '--title', title,
+    ...(shell ? ['--shell', 'powershell.exe'] : []), '--command', command]).terminal;
+  let term;
+  try { term = create(true); } catch (e) {
+    if (!/shell/i.test(e.message)) throw e;
+    term = create(false);
+  }
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      sleep(1500);
+      const all = readTerminalAll(environment, term.handle);
+      const b = all.findIndex((l) => l.trim() === 'RB_OUT_BEGIN');
+      const e = all.findIndex((l, i) => i > b && l.trim() === 'RB_OUT_END');
+      if (b >= 0 && e > b) return all.slice(b + 1, e);
+      if (Date.now() > deadline) throw new Error(`no result from ${environment || 'this PC'} within ${timeoutMs / 1000}s`);
+    }
+  } finally {
+    try { orca(['terminal', 'close', ...env, '--terminal', term.handle]); } catch {}
+  }
+}
+
+// ---------- lender check: is someone using the lender PC? ----------
+
+function probeVerdict(r, cfg) {
+  if (r.locked) return { verdict: 'idle', reasons: ['PC is locked'] };
+  if (!r.ok) return { verdict: 'unknown', reasons: [`screenshot failed: ${r.captureError}`] };
+  const reasons = [];
+  if (r.changedPct > cfg.probeChangePct) reasons.push(`${r.changedPct}% of the screen changed in ${r.intervalSec}s`);
+  if (r.foregroundChanged) reasons.push('the window in front changed');
+  if (r.idleSec >= 0 && r.idleSec < r.intervalSec + 5) reasons.push(`keyboard/mouse used ${r.idleSec}s ago`);
+  if (r.foreground?.fullscreen) reasons.push(`full-screen app in front: ${r.foreground.process} "${r.foreground.title}"`);
+  if (r.blackFrame) return { verdict: 'unknown', reasons: [...reasons, 'screenshot is black (exclusive full-screen game or secure desktop?)'] };
+  return reasons.length ? { verdict: 'active', reasons } : { verdict: 'idle', reasons: [`screen unchanged for ${r.intervalSec}s, no input for ${r.idleSec}s`] };
+}
+
+function probeLender(cfg, { fresh = false } = {}) {
+  const cacheFile = path.join(PROBE_DIR, 'last.json');
+  const cached = readJson(cacheFile, null);
+  if (!fresh && cached && cached.environment === cfg.environment && Date.now() - Date.parse(cached.checkedAt) < cfg.probeCacheMinutes * 60000)
+    return { ...cached, ...(cached.probe ? probeVerdict(cached.probe, cfg) : {}), cached: true };
+  if (!cfg.lenderDir)
+    return { verdict: 'unknown', reasons: ['lenderDir is not configured, so the lender cannot be checked (rerun setup-lender.ps1, then borrow.mjs config --lender-dir <path it prints>)'], images: [] };
+  const script = path.win32.join(cfg.lenderDir, cfg.lenderProbe);
+  let lines;
+  try {
+    lines = runOnHost(cfg.environment, `path:${cfg.lenderDir}`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -File '${script.replace(/'/g, "''")}' -Interval ${Number(cfg.probeIntervalSec)}`,
+      { timeoutMs: (Number(cfg.probeIntervalSec) + 60) * 1000, title: 'ram-borrower probe' });
+  } catch (e) {
+    return { verdict: 'unknown', reasons: [`could not run the probe on ${cfg.environment}: ${e.message}`], images: [] };
+  }
+  const s = lines.join('').replace(/\s/g, '');
+  const b = s.indexOf('RB_PROBE_BEGIN'), e = s.indexOf('RB_PROBE_END');
+  if (b < 0 || e < b) return { verdict: 'unknown', reasons: ['the probe printed no result'], images: [] };
+  const [jsonB64, img1, img2] = s.slice(b + 'RB_PROBE_BEGIN'.length, e).split('~');
+  const raw = JSON.parse(Buffer.from(jsonB64, 'base64').toString('utf8'));
+  fs.mkdirSync(PROBE_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const images = [img1, img2].map((b64, i) => {
+    if (!b64) return null;
+    const file = path.join(PROBE_DIR, `${stamp}-${i + 1}.jpg`);
+    fs.writeFileSync(file, Buffer.from(b64, 'base64'));
+    return file;
+  }).filter(Boolean);
+  // Keep the last 10 screenshot pairs.
+  const old = fs.readdirSync(PROBE_DIR).filter((f) => f.endsWith('.jpg')).sort().reverse().slice(20);
+  for (const f of old) fs.rmSync(path.join(PROBE_DIR, f), { force: true });
+  const result = { environment: cfg.environment, checkedAt: new Date().toISOString(), ...probeVerdict(raw, cfg), images, probe: raw };
+  writeJson(cacheFile, result);
+  return result;
+}
+
 // ---------- remote repo resolution ----------
 
 function localRepo(cwd) {
@@ -348,6 +450,7 @@ function cmdPair() {
   const name = args.name || config().environment;
   const patch = { environment: name };
   if (args['remote-dir']) patch.remoteDir = args['remote-dir'];
+  if (args['lender-dir']) patch.lenderDir = args['lender-dir'];
   if (code) {
     const saved = (orca(['environment', 'list']).environments || []).some((e) => e.name === name || e.id === name);
     if (saved) console.log(`environment "${name}" is already saved; keeping it (remove it with: orca environment rm --environment ${name})`);
@@ -370,6 +473,11 @@ function cmdConfig() {
     patch.prefer = args.prefer;
   }
   if (args['remote-dir']) patch.remoteDir = args['remote-dir'];
+  if (args['lender-dir']) patch.lenderDir = args['lender-dir'];
+  if (args['lender-probe']) patch.lenderProbe = args['lender-probe'];
+  if (args['lender-check']) patch.lenderCheck = !/^(off|false|no|0)$/i.test(args['lender-check']);
+  for (const [flag, key] of Object.entries({ 'probe-interval': 'probeIntervalSec', 'probe-change-pct': 'probeChangePct', 'probe-cache-minutes': 'probeCacheMinutes' }))
+    if (args[flag] !== undefined) patch[key] = Number(args[flag]);
   const num = (v) => (v === 'auto' ? 'auto' : v === 'none' ? null : Number(v));
   const nums = { 'min-free-gb': 'minFreeGB', 'min-free-pct': 'minFreePct', 'agent-gb': 'agentGB', 'agent-commit-gb': 'agentCommitGB',
     'commit-reserve-gb': 'commitReserveGB', 'max-agents-local': 'maxAgentsLocal', 'max-agents-remote': 'maxAgentsRemote', 'ramp-minutes': 'rampMinutes' };
@@ -395,29 +503,54 @@ function cmdStart() {
   };
 
   // A repo the lender cannot clone from/push to rules the lender out before placement.
-  let remoteBlocked = null;
+  let repoBlocked = null;
   if ((args.where || 'auto') !== 'local') {
-    try { localRepo(path.resolve(args.path || process.cwd())); } catch (e) { remoteBlocked = e.message; }
+    try { localRepo(path.resolve(args.path || process.cwd())); } catch (e) { repoBlocked = e.message; }
   }
+  let remoteBlocked = repoBlocked;
 
   // Placement and slot reservation happen under one lock, so parallel starts cannot take the
   // same last slot. When nothing has room: refuse, or with --wait keep retrying until a slot frees.
+  // Before the lender gets work, check nobody is using it (two screenshots, see probe.ps1).
+  // The check runs outside the lock (it takes ~15 s) and its result is cached for a few minutes.
+  const checkLender = cfg.lenderCheck && !args['lender-ok'] && !args['no-probe'];
+  let lender = null;
   const waitUntil = Date.now() + Number(args.wait || 0) * 60000;
   let d;
   for (;;) {
     d = withLock(() => {
       const pick = decide(cfg, args.where || 'auto', { remoteBlocked });
+      if (pick.where === 'remote' && pick.slotsAvailable && checkLender && !lender) return { ...pick, needProbe: true };
       if ((pick.slotsAvailable || args.force) && !dryRun)
         saveJob({ where: pick.where, ...(pick.where === 'remote' ? { environment: cfg.environment } : {}), startedAt: new Date().toISOString(), forced: !pick.slotsAvailable || undefined });
       return pick;
     });
+    if (d.needProbe) {
+      lender = probeLender(cfg);
+      if (lender.verdict !== 'idle') {
+        if (args.where === 'remote') {
+          console.log(JSON.stringify({ ok: false, lenderBusy: true, lender,
+            next: `Nothing started. ${cfg.environment} looks in use (${lender.reasons.join('; ')}). Look at the screenshots in lender.images, tell the user what is on that screen, and ask whether to borrow it anyway. If they say yes, rerun with --lender-ok.` }, null, 2));
+          process.exit(4);
+        }
+        remoteBlocked = `${cfg.environment} looks in use (${lender.reasons.join('; ')}); not borrowing it without the user's OK`;
+      }
+      continue;
+    }
     if (d.slotsAvailable || args.force || dryRun || Date.now() >= waitUntil) break;
+    lender = null; // re-check the lender (cache permitting) before the next attempt
+    remoteBlocked = repoBlocked;
     sleep(Math.min(30000, waitUntil - Date.now()));
   }
+  const lenderBusy = lender && lender.verdict !== 'idle';
+  if (lenderBusy)
+    warnings.push(`${cfg.environment} looks in use (${lender.reasons.join('; ')}), so it was not used. Tell the user; with their OK, rerun with --lender-ok.`);
   if (!d.slotsAvailable && args.force) warnings.push(`forced onto a full ${d.where === 'remote' ? cfg.environment : 'PC'}; it may swap`);
   if (!d.slotsAvailable && !args.force && !dryRun) {
-    console.log(JSON.stringify({ ok: false, atCapacity: true, decision: d,
-      next: 'Nothing started. Tell the user both PCs are full; offer to wait (start --wait <minutes>), close idle agents (clean skill), or force it (--force).' }, null, 2));
+    console.log(JSON.stringify({ ok: false, atCapacity: true, lenderBusy: lenderBusy || undefined, lender: lender || undefined, decision: d,
+      next: lenderBusy
+        ? `Nothing started. This PC is full and ${cfg.environment} looks in use. Look at the screenshots in lender.images, tell the user what is on that screen, and ask whether to borrow it anyway (rerun with --lender-ok) or wait (--wait <minutes>).`
+        : 'Nothing started. Tell the user both PCs are full; offer to wait (start --wait <minutes>), close idle agents (clean skill), or force it (--force).' }, null, 2));
     process.exit(3);
   }
 
@@ -468,7 +601,7 @@ function cmdStart() {
 
   if (dryRun) {
     fs.unlinkSync(specFile);
-    const out = { ok: true, dryRun: true, atCapacity: !d.slotsAvailable, decision: d, warnings, command: [ORCA, ...ws, '--json'], spec };
+    const out = { ok: true, dryRun: true, atCapacity: !d.slotsAvailable, lender: lender || undefined, decision: d, warnings, command: [ORCA, ...ws, '--json'], spec };
     return console.log(args.json ? JSON.stringify(out) : `${JSON.stringify(out, null, 2)}`);
   }
 
@@ -499,12 +632,139 @@ function cmdStart() {
     ranOn: d.where === 'remote' ? cfg.environment : 'this PC',
     reason: d.reason,
     warnings,
+    lender: lender || undefined,
     job,
     receipt,
     next: 'End your turn now. Orca wakes you with the worker_done report. ' +
-      (d.where === 'remote' ? 'Then bring code changes here with: borrow.mjs fetch <branch from the report>' : 'Its branch is already in this repo.'),
+      `Watch it any time with: borrow.mjs peek ${job.id} (add --follow to stream${d.where === 'remote' ? ', borrow.mjs diff ' + job.id + ' for its code so far' : ''}). ` +
+      (d.where === 'remote' ? 'When it reports, bring code changes here with: borrow.mjs fetch <branch from the report>' : 'Its branch is already in this repo.'),
   };
   console.log(JSON.stringify(out, null, 2));
+}
+
+function cmdProbe() {
+  const cfg = config();
+  const r = probeLender(cfg, { fresh: !!args.fresh });
+  if (args.json) return console.log(JSON.stringify({ ok: true, ...r }, null, 2));
+  console.log(`${cfg.environment}: ${r.verdict.toUpperCase()}${r.cached ? ` (cached from ${r.checkedAt}; --fresh to re-check)` : ''}`);
+  for (const reason of r.reasons) console.log(`  - ${reason}`);
+  if (r.probe?.foreground) console.log(`  in front: ${r.probe.foreground.process} "${r.probe.foreground.title}"${r.probe.foreground.fullscreen ? ' (full screen)' : ''}`);
+  for (const img of r.images || []) console.log(`  screenshot: ${img}`);
+  console.log(r.verdict === 'idle'
+    ? '\nLooks free to borrow. Look at the screenshots to confirm, then start.'
+    : '\nLooks in use (or could not tell). Look at the screenshots, tell the user what is on that screen, and only borrow it with their OK (start --lender-ok).');
+}
+
+// ---------- watching workers live ----------
+
+function findJob(ref) {
+  const jobs = readJson(JOBS_FILE, []);
+  if (!ref) return jobs.find((j) => j.dispatchId) || fail('no started jobs yet; pass a job id or dispatch id');
+  return jobs.find((j) => j.id === ref || j.dispatchId === ref || j.name === ref) || { dispatchId: ref };
+}
+
+// worker-read works from this PC (the Run lives here) for local and lender workers alike;
+// fall back to asking the lender directly for older Orca builds.
+function workerRead(job, extra = []) {
+  try { return orca(['orchestration', 'worker-read', '--dispatch', job.dispatchId, ...extra]); } catch (e) {
+    if (!job.environment) throw e;
+    return orca(['orchestration', 'worker-read', '--environment', job.environment, '--dispatch', job.dispatchId, ...extra]);
+  }
+}
+const readRows = (r) => r.terminal?.tail ?? (r.entries || r.messages || r.items || []).map((e) => e.text ?? e.content ?? JSON.stringify(e));
+
+function cmdPeek() {
+  const job = findJob(args._[0]);
+  if (args.open) {
+    const show = orca(['orchestration', 'worker-show', '--dispatch', job.dispatchId]);
+    orca(['terminal', 'switch', ...(job.environment ? ['--environment', job.environment] : []), '--terminal', show.terminal]);
+    console.log(`showing ${job.dispatchId} in Orca${job.environment ? ` (${job.environment}'s terminal)` : ''}`);
+  }
+  let r = workerRead(job, ['--limit', String(args.limit || 60)]);
+  console.log(`--- ${job.title || job.dispatchId} on ${job.environment || 'this PC'}: worker ${r.status?.worker ?? '?'}, ${r.status?.liveness ?? '?'} (${r.source})`);
+  console.log(readRows(r).join('\n'));
+  if (!args.follow) return;
+  const settled = new Set(['succeeded', 'failed', 'cancelled', 'canceled', 'abandoned']);
+  let cursor = r.cursor;
+  while (!settled.has(r.status?.worker)) {
+    sleep(3000);
+    r = workerRead(job, cursor ? ['--cursor', cursor] : []);
+    const rows = readRows(r);
+    if (rows.length) console.log(rows.join('\n'));
+    cursor = r.cursor || cursor;
+  }
+  console.log(`--- worker ${r.status.worker}`);
+}
+
+function cmdDiff() {
+  const job = findJob(args._[0]);
+  const show = orca(['orchestration', 'worker-show', '--dispatch', job.dispatchId]);
+  const workspace = show.workspace || job.worktree;
+  if (!workspace) fail(`cannot tell which workspace ${job.dispatchId} runs in`);
+  const base = job.base ? `origin/${job.base}` : 'HEAD';
+  const gitCmds = [`git status --short --branch`, `git --no-pager log --oneline -15 ${base}..HEAD`, `git --no-pager diff --stat ${base}`];
+  if (args.full) gitCmds.push(`git --no-pager diff ${base}`);
+  if (!job.environment) {
+    const dir = workspace.split('::').pop();
+    for (const c of gitCmds) console.log(`$ ${c}\n${git(c.split(' ').slice(1), dir, { allowFail: true }) ?? ''}`);
+    return;
+  }
+  const ps = gitCmds.map((c) => `Write-Output '$ ${c}'; ${c} 2>&1 | Out-String -Width 400`).join('; ');
+  console.log(runOnHost(job.environment, `id:${workspace}`, ps, { title: 'ram-borrower diff' }).join('\n'));
+}
+
+// ---------- doctor: is the link to the lender good enough? ----------
+
+function cmdDoctor() {
+  const cfg = config();
+  const env = cfg.environment;
+  const results = [];
+  const check = (name, fn) => {
+    const t0 = Date.now();
+    try { const detail = fn(); results.push({ name, ok: true, ms: Date.now() - t0, detail }); } catch (e) { results.push({ name, ok: false, ms: Date.now() - t0, detail: e.message }); }
+  };
+  check('paired', () => {
+    const saved = (orca(['environment', 'list']).environments || []).find((e) => e.name === env || e.id === env);
+    if (!saved) throw new Error(`no saved environment "${env}" (run borrow.mjs pair)`);
+    return `${saved.name || saved.id}`;
+  });
+  check('round trip (5 x orca status)', () => {
+    const times = [];
+    for (let i = 0; i < 5; i++) { const t = Date.now(); orca(['status', '--environment', env], 20000); times.push(Date.now() - t); }
+    return `min ${Math.min(...times)} ms, max ${Math.max(...times)} ms (includes ~0.3 s of local CLI start-up per call)`;
+  });
+  check('memory report', () => { const m = hostMemory(env); return `${m.availableGB} / ${m.totalGB} GB free, ${m.agents} agent(s) running`; });
+  check('repos visible', () => `${(orca(['repo', 'list', '--environment', env]).repos || []).length} repo(s)`);
+  if (!cfg.lenderDir) results.push({ name: 'live terminal streaming', ok: false, detail: 'lenderDir not configured (borrow.mjs config --lender-dir <path from setup-lender.ps1>)' });
+  else {
+    check('live terminal streaming', () => {
+      // Print a tick every 0.5 s for 6 s and read the terminal while it runs: ticks should arrive
+      // a few at a time, the way you watch a worker live.
+      const cmd = `1..12 | ForEach-Object { Write-Output ('RB_TICK ' + $_); Start-Sleep -Milliseconds 500 }`;
+      const term = orca(['terminal', 'create', '--environment', env, '--worktree', `path:${cfg.lenderDir}`, '--title', 'ram-borrower doctor', '--shell', 'powershell.exe', '--command', cmd]).terminal;
+      const t0 = Date.now();
+      const seen = [];
+      try {
+        while (Date.now() - t0 < 30000) {
+          const ticks = readTerminalAll(env, term.handle).filter((l) => /^RB_TICK \d+$/.test(l.trim())).length;
+          if (ticks !== seen.at(-1)?.ticks) seen.push({ atMs: Date.now() - t0, ticks });
+          if (ticks >= 12) break;
+          sleep(400);
+        }
+      } finally { try { orca(['terminal', 'close', '--environment', env, '--terminal', term.handle]); } catch {} }
+      const last = seen.at(-1) || { ticks: 0, atMs: 0 };
+      if (last.ticks < 12) throw new Error(`only ${last.ticks}/12 lines arrived in 30 s`);
+      const updates = seen.filter((s) => s.ticks > 0).length;
+      return `12/12 lines in ${(last.atMs / 1000).toFixed(1)} s (they took 6 s to print), seen in ${updates} separate reads${updates < 3 ? ' (arrived in bursts, not live)' : ' (live)'}`;
+    });
+    check('lender check (screenshots)', () => {
+      const r = probeLender(cfg, { fresh: true });
+      if (r.verdict === 'unknown' && !r.images.length) throw new Error(r.reasons.join('; '));
+      return `${r.verdict}: ${r.reasons.join('; ')}; ${r.images.join(', ')}`;
+    });
+  }
+  if (args.json) return console.log(JSON.stringify({ ok: results.every((r) => r.ok), environment: env, results }, null, 2));
+  for (const r of results) console.log(`${r.ok ? '[ok]  ' : '[FAIL]'} ${r.name.padEnd(28)} ${r.detail}${r.ms != null ? `  (${(r.ms / 1000).toFixed(1)} s)` : ''}`);
 }
 
 function cmdFetch() {
@@ -538,17 +798,26 @@ const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low 
         [--path <repo>] [--base <branch>] [--push] [--name <worktree>] [--top-level]
         [--keep-open] [--setup run|skip|inherit] [--dry-run] [--json]
         exits 3 with atCapacity:true (nothing started) when no PC has room
+        [--lender-ok]  the user OK'd borrowing the lender even though it looks in use
+        [--no-probe]   skip the lender screenshot check for this start
+        exits 4 with lenderBusy:true (nothing started) when --where remote and the lender looks in use
+  borrow.mjs probe [--fresh] [--json]       screenshot the lender twice, 10 s apart: is anyone using it?
+  borrow.mjs peek [<job>] [--follow] [--open] [--limit 60]   a worker's output, live (--open shows it in Orca)
+  borrow.mjs diff [<job>] [--full]          a worker's code changes so far, read from its worktree
+  borrow.mjs doctor [--json]                check the link to the lender: latency, live streaming, probe
   borrow.mjs fetch <branch> [--merge] [--path <repo>]
   borrow.mjs jobs [--limit 10] [--json]
-  borrow.mjs config [--environment <name>] [--agent <id>] [--remote-dir <path>]
+  borrow.mjs config [--environment <name>] [--agent <id>] [--remote-dir <path>] [--lender-dir <path>]
         [--prefer remote|local|balance] [--min-free-gb 3] [--min-free-pct 15]
         [--agent-gb auto|<n>] [--agent-commit-gb auto|<n>] [--commit-reserve-gb 4]
         [--max-agents-local none|<n>] [--max-agents-remote none|<n>] [--ramp-minutes 3]
+        [--lender-check on|off] [--probe-interval 10] [--probe-change-pct 1] [--probe-cache-minutes 5]
 
 config: ${CONFIG_FILE}`;
 
 try {
-  ({ status: cmdStatus, pair: cmdPair, start: cmdStart, run: cmdStart, fetch: cmdFetch, jobs: cmdJobs, config: cmdConfig }[cmd]
+  ({ status: cmdStatus, pair: cmdPair, start: cmdStart, run: cmdStart, fetch: cmdFetch, jobs: cmdJobs, config: cmdConfig,
+    probe: cmdProbe, peek: cmdPeek, diff: cmdDiff, doctor: cmdDoctor }[cmd]
     || (() => console.log(HELP)))();
 } catch (e) {
   fail(e.message);

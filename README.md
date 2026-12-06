@@ -42,6 +42,43 @@ cap    = maxAgents − running agents − starting                          (opt
 
 Every number can be changed with `borrow.mjs config`.
 
+## Lender check: is someone using the downstairs PC?
+
+Before an agent goes downstairs, the skill runs `downstairs/probe.ps1` on that PC through
+an Orca terminal (`borrow.mjs probe`). The probe:
+- takes two screenshots 10 s apart;
+- measures how much of the screen changed;
+- reads how long since the last keyboard or mouse input;
+- checks whether a full-screen app is in front.
+
+It sends small JPEGs of both screenshots back up, and the calling agent looks at them as
+well.
+
+| What it sees | What happens |
+|---|---|
+| Screen unchanged, no recent input, nothing full screen (or PC locked) | borrow it |
+| Screen changed, recent input, or a full-screen app | ask you first; auto runs the agent upstairs meanwhile |
+| Black screenshot (exclusive full-screen games can't be captured) | ask you first |
+
+A result is reused for 5 minutes, so a batch of starts takes one pair of screenshots. You
+give permission with `start --lender-ok`. Screenshots stay on the upstairs PC in
+`~/.config/ram-borrower/probe/`, which keeps the last 10 pairs.
+
+## Watching lender workers live
+
+- Lender workers are normal Orca workers whose Run lives upstairs. Their `worker_done`
+  report wakes the calling agent here, and `orca orchestration worker-read` streams their
+  output over the paired connection.
+- `borrow.mjs peek <job> --follow` shows the output live, and `peek <job> --open` brings
+  the worker's terminal up in this PC's Orca window.
+- `borrow.mjs diff <job>` shows a worker's commits and changed files so far, read from its
+  worktree downstairs.
+- Code arrives upstairs when the worker pushes and you `fetch` the branch. There is no
+  live file sync.
+- `borrow.mjs doctor` checks the link: round-trip time, whether a remote terminal's output
+  streams live (12 lines printed over 6 s should show up in several reads, not one burst),
+  and the screenshot check.
+
 ## Setup
 
 ### 1. Downstairs (the lender), once
@@ -60,7 +97,13 @@ The script:
 - checks the tools and installs Orca's `orca-cli` and `orchestration` skills
 - starts a headless Orca if the app is closed
 - opens Orca's port on Private networks
+- creates `~\orca\ram-lender` with `probe.ps1` and adds it to Orca as a folder workspace,
+  then takes a test screenshot
 - prints a pairing command for the upstairs PC
+
+Screenshots need Orca running in your logged-in desktop session: the Orca app, or
+`-Autostart`, which starts at logon. Orca running as a Windows service can't see the
+screen.
 
 The pairing link gives control of that PC's Orca, so copy it straight across. Don't
 commit or share it.
@@ -70,12 +113,12 @@ commit or share it.
 ```powershell
 git clone https://github.com/Toom68/ram-borrower
 cd ram-borrower
-powershell -ExecutionPolicy Bypass -File upstairs\install.ps1 -PairingCode "orca://pair?..." -RemoteDir "C:\Users\<you>\orca\projects"
+powershell -ExecutionPolicy Bypass -File upstairs\install.ps1 -PairingCode "orca://pair?..." -RemoteDir "C:\Users\<you>\orca\projects" -LenderDir "C:\Users\<you>\orca\ram-lender"
 ```
 
 This copies the skill into `~/.agents/skills` and `~/.claude/skills` (so devin, claude,
 codex and other agents in Orca can use it), saves the lender as Orca environment
-`downstairs`, and shows `status`.
+`downstairs`, shows `status`, and runs `doctor` to check the link.
 
 ## Use
 
@@ -85,8 +128,12 @@ this downstairs"*. You can also call the script directly:
 ```text
 node ~/.agents/skills/ram-borrower/scripts/borrow.mjs status
 node ~/.agents/skills/ram-borrower/scripts/borrow.mjs start --spec "Add tests for the parser" [--where remote] [--push]
+node ~/.agents/skills/ram-borrower/scripts/borrow.mjs probe
+node ~/.agents/skills/ram-borrower/scripts/borrow.mjs peek --follow
+node ~/.agents/skills/ram-borrower/scripts/borrow.mjs diff
 node ~/.agents/skills/ram-borrower/scripts/borrow.mjs fetch <branch-from-report>
 node ~/.agents/skills/ram-borrower/scripts/borrow.mjs jobs
+node ~/.agents/skills/ram-borrower/scripts/borrow.mjs doctor
 ```
 
 `status` output looks like:
@@ -109,8 +156,9 @@ stay upstairs.
 
 ```
 skill/ram-borrower/SKILL.md            the skill agents read
-skill/ram-borrower/scripts/borrow.mjs  status / start / fetch / jobs / pair / config
+skill/ram-borrower/scripts/borrow.mjs  status / start / probe / peek / diff / doctor / fetch / jobs / pair / config
 downstairs/setup-lender.ps1            one-time lender setup
+downstairs/probe.ps1                   two screenshots + input/full-screen check, run on the lender
 upstairs/install.ps1                   install the skill + pair
 ```
 

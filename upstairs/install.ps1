@@ -16,6 +16,7 @@
 param(
   [string]$PairingCode,
   [string]$RemoteDir,
+  [string]$LenderDir,   # lender folder holding probe.ps1 (the screenshot check), printed by setup-lender.ps1
   [string]$Name = 'downstairs',
   [string]$Agent
 )
@@ -37,6 +38,7 @@ foreach ($t in $targets) {
 $borrow = Join-Path $HOME '.agents\skills\ram-borrower\scripts\borrow.mjs'
 $cfgArgs = @()
 if ($Agent) { $cfgArgs += @('--agent', $Agent) }
+if ($LenderDir) { $cfgArgs += @('--lender-dir', $LenderDir) }
 if ($cfgArgs) { & node $borrow config @cfgArgs | Out-Null }
 
 if ($PairingCode) {
@@ -50,4 +52,8 @@ if ($PairingCode) {
 
 Write-Host ''
 & node $borrow status
+if ($PairingCode) {
+  Write-Host "`nChecking the link to $Name (latency, live streaming, screenshot check)...`n"
+  & node $borrow doctor
+}
 Write-Host "`nAgents can now use the ram-borrower skill. Try asking one: 'borrow RAM: run <task> downstairs'."
