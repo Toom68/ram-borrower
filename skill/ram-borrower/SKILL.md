@@ -4,7 +4,8 @@ description: >-
   Run more agents at once by using a second PC's RAM. Starts Orca worker agents on a paired
   "lender" PC (default name "downstairs") or on this PC, whichever has room. Before
   borrowing, it screenshots the lender twice and asks the user if someone is using it
-  (gaming, working). It refuses or queues when both PCs are full, lets you watch lender
+  (gaming, working), and keeps checking while agents run there, freezing them and
+  giving the RAM back if someone starts using it. It refuses or queues when both PCs are full, lets you watch lender
   workers live, and gets their results back here: the worker_done report comes to your Orca
   mailbox and code comes back as a pushed git branch. Use when the user says "borrow
   RAM", "run this downstairs", "offload this agent", "this PC is out of memory/RAM", "run
@@ -51,6 +52,7 @@ borrow.mjs probe [--fresh]                # screenshot the lender twice, 10 s ap
 borrow.mjs peek [<job>] [--follow] [--open]  # a worker's output; --follow streams it, --open shows it in Orca
 borrow.mjs diff [<job>] [--full]          # a worker's code changes so far, read live from its worktree
 borrow.mjs release [<job>...]             # close a finished lender worker's session to free the lender's RAM
+borrow.mjs pause [<job>...] / resume [<job>...]  # freeze / unfreeze lender agents by hand (the watcher does this itself)
 borrow.mjs doctor                         # check the link: latency, live streaming, screenshot check
 borrow.mjs fetch <branch> [--merge]       # bring a lender worker's pushed branch here
 borrow.mjs jobs                           # recent starts and where they went
@@ -83,6 +85,29 @@ screenshots** (open the image files it prints). You are the second check:
 - Never pass `--lender-ok` or `--no-probe` on your own.
 
 The screenshots are of someone else's screen: describe them only as far as needed to decide.
+
+## While agents run there: the watcher pauses them if the lender gets used
+
+After the first lender `start`, a background watcher (`borrow.mjs watch`) keeps checking the
+lender while it has running agents. It runs every 60 s and takes two screenshots 5 s apart,
+plus the input and full-screen checks.
+- **Someone starts using the PC:** it freezes those agents' processes and empties their
+  RAM, so the person gets the memory back. It notes this on the calling workspace in Orca,
+  marks it unread, and sends you a `ram-borrower: paused ...` status message.
+- **The PC is idle again:** after 2 idle checks in a row it resumes the agents and sends
+  `ram-borrower: resumed ...`.
+- **Your own agents scrolling output** in a visible Orca window on the lender doesn't count
+  as use, as long as nobody touched the keyboard or mouse.
+- **Exemptions:** jobs started with `--lender-ok` are never paused. Neither is anything
+  while the lender is unreachable.
+- **End:** the watcher exits by itself when no lender jobs are left. Its log is
+  `~/.config/ram-borrower/watch.log`.
+
+When a paused/resumed message arrives, tell the user briefly. Then end your turn: a
+paused worker is not failed, so don't restart or stop it. A request cut off by the pause
+may fail once after resume; check with `peek`. `borrow.mjs resume <job>` resumes early,
+but only when the user asks. `pause <job>` freezes a job by hand. `jobs` shows each job's
+state (`started`, `paused`, `finished`, `released`).
 
 ## Watching workers live
 

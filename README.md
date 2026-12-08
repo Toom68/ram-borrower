@@ -64,6 +64,25 @@ A result is reused for 5 minutes, so a batch of starts takes one pair of screens
 give permission with `start --lender-ok`. Screenshots stay on the upstairs PC in
 `~/.config/ram-borrower/probe/`, which keeps the last 10 pairs.
 
+### While agents are running downstairs
+
+`start` also launches a background watcher that keeps checking downstairs every minute
+while agents run there, using two screenshots 5 s apart plus input and full-screen checks.
+
+| What it sees | What happens |
+|---|---|
+| Someone starts using the PC | the downstairs agents are frozen (suspended) and their RAM is emptied out, so the game or app gets it back; you get a note and an unread mark on the calling workspace |
+| Idle for 2 checks in a row | the agents resume where they were |
+| Only the agents' own output scrolling in a downstairs Orca window, nobody touching input | ignored |
+
+- **No lost work:** a request that was in flight when an agent froze may fail once after
+  resume; the agent carries on.
+- **Exemptions:** jobs you started with `--lender-ok` are never paused.
+- **End:** the watcher exits when no downstairs jobs are left. Its log is
+  `~/.config/ram-borrower/watch.log`.
+- **Manual control:** `borrow.mjs pause` / `resume <job>`. Turn the watcher off with
+  `config --watch off`; change the interval with `config --watch-every <s>`.
+
 ## Watching lender workers live
 
 - Lender workers are normal Orca workers whose Run lives upstairs. Their `worker_done`

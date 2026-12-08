@@ -10,7 +10,7 @@
 //
 // Usage: borrow.mjs <status|pair|start|fetch|jobs|config> [options]   (borrow.mjs help)
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,13 +39,21 @@ const DEFAULTS = {
   probeIntervalSec: 10, // seconds between the two screenshots
   probeChangePct: 1, // more than this % of the screen changing between them = someone is using it
   probeCacheMinutes: 5, // reuse a probe this recent instead of taking new screenshots
+  inputIdleSec: 60, // keyboard/mouse used within this many seconds = someone is using the lender
+  ignoreScreenChangesFrom: ['Orca'], // a changing screen doesn't count when this app is in front and nobody touched input (agents scrolling their own output)
+  watch: true, // keep checking the lender while agents run there, and pause them if someone starts using it
+  watchEverySec: 60, // how often the watcher checks
+  watchProbeIntervalSec: 5, // seconds between the watcher's two screenshots
+  resumeAfterIdleChecks: 2, // resume paused agents only after this many idle checks in a row
 };
 const PROBE_DIR = path.join(HOME, 'probe');
+const WATCH_FILE = path.join(HOME, 'watch.json');
+const WATCH_LOG = path.join(HOME, 'watch.log');
 const AGENT_SESSION_MIN_GB = 0.3; // Orca sessions using less than this are plain shells, not agents
 
 // ---------- args ----------
 
-const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help', 'force', 'lender-ok', 'fresh', 'follow', 'open', 'no-probe']);
+const BOOL = new Set(['json', 'dry-run', 'push', 'keep-open', 'top-level', 'merge', 'help', 'force', 'lender-ok', 'fresh', 'follow', 'open', 'no-probe', 'once']);
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -313,12 +321,78 @@ function probeVerdict(r, cfg) {
   if (r.locked) return { verdict: 'idle', reasons: ['PC is locked'] };
   if (!r.ok) return { verdict: 'unknown', reasons: [`screenshot failed: ${r.captureError}`] };
   const reasons = [];
-  if (r.changedPct > cfg.probeChangePct) reasons.push(`${r.changedPct}% of the screen changed in ${r.intervalSec}s`);
+  const inputIdleSec = Math.max(Number(cfg.inputIdleSec) || 0, r.intervalSec + 5);
+  const recentInput = r.idleSec >= 0 && r.idleSec < inputIdleSec;
+  // Agents running in a visible Orca window scroll their own output; that is not a person.
+  const selfAnimated = !recentInput && !r.foreground?.fullscreen &&
+    (cfg.ignoreScreenChangesFrom || []).some((p) => p.toLowerCase() === String(r.foreground?.process || '').toLowerCase());
+  if (r.changedPct > cfg.probeChangePct && !selfAnimated) reasons.push(`${r.changedPct}% of the screen changed in ${r.intervalSec}s`);
   if (r.foregroundChanged) reasons.push('the window in front changed');
-  if (r.idleSec >= 0 && r.idleSec < r.intervalSec + 5) reasons.push(`keyboard/mouse used ${r.idleSec}s ago`);
+  if (recentInput) reasons.push(`keyboard/mouse used ${r.idleSec}s ago`);
   if (r.foreground?.fullscreen) reasons.push(`full-screen app in front: ${r.foreground.process} "${r.foreground.title}"`);
   if (r.blackFrame) return { verdict: 'unknown', reasons: [...reasons, 'screenshot is black (exclusive full-screen game or secure desktop?)'] };
   return reasons.length ? { verdict: 'active', reasons } : { verdict: 'idle', reasons: [`screen unchanged for ${r.intervalSec}s, no input for ${r.idleSec}s`] };
+}
+
+// ---------- pausing lender agents (suspend + trim their RAM) ----------
+
+// PowerShell run on the lender: suspends or resumes every process under the given root pids
+// (an agent session and its children). On suspend it also empties their working sets, so the
+// RAM goes back to whoever is using the PC (Windows pages it back in on resume).
+function pausePs(action, rootPids) {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class RbPause {
+  [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h);
+  [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h);
+  [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
+}
+"@
+$roots = @(${rootPids.map(Number).filter(Boolean).join(',')})
+$skip = @('Orca','OpenConsole','conhost','explorer','csrss','wininit','services','svchost','System')
+$procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name
+$kids = @{}; foreach ($p in $procs) { $k = [int]$p.ParentProcessId; if (-not $kids[$k]) { $kids[$k] = @() }; $kids[$k] += [int]$p.ProcessId }
+$seen = @{}; $queue = New-Object System.Collections.Queue; foreach ($r in $roots) { $queue.Enqueue([int]$r) }
+while ($queue.Count) { $id = $queue.Dequeue(); if ($seen[$id]) { continue }; $seen[$id] = $true; foreach ($c in @($kids[$id])) { if ($c) { $queue.Enqueue($c) } } }
+$before = 0; $after = 0; $done = @()
+foreach ($id in $seen.Keys) {
+  $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
+  if (-not $gp -or $skip -contains $gp.ProcessName) { continue }
+  $before += $gp.WorkingSet64
+  $h = [RbPause]::OpenProcess(0x0D00, $false, $id)
+  if ($h -eq [IntPtr]::Zero) { continue }
+  try {
+    if ('${action}' -eq 'suspend') { [void][RbPause]::NtSuspendProcess($h); [void][RbPause]::EmptyWorkingSet($h) }
+    else { [void][RbPause]::NtResumeProcess($h) }
+    $done += $gp.ProcessName + ':' + $id
+  } finally { [void][RbPause]::CloseHandle($h) }
+  $g2 = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($g2) { $after += $g2.WorkingSet64 }
+}
+[Console]::Out.WriteLine((@{ action = '${action}'; processes = $done; ramBeforeMB = [int]($before / 1MB); ramAfterMB = [int]($after / 1MB) } | ConvertTo-Json -Compress))
+`;
+  return `powershell -NoProfile -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`;
+}
+
+// Root pids of each job's agent session on the lender, from the lender's own memory report.
+function lenderSessionPids(cfg, jobs) {
+  const res = orca(['diagnostics', 'memory', '--environment', cfg.environment], 30000);
+  const byWorktree = new Map((res.worktrees || []).map((w) => [String(w.worktreeId).toLowerCase(), (w.sessions || []).map((s) => s.pid).filter(Boolean)]));
+  return new Map(jobs.map((j) => [j.id, byWorktree.get(String(j.worktree || '').toLowerCase()) || []]));
+}
+
+function pauseOrResume(cfg, jobs, action) {
+  const pids = lenderSessionPids(cfg, jobs);
+  const all = [...pids.values()].flat();
+  if (!all.length) return { action, processes: [], note: 'no agent sessions found for these jobs on the lender' };
+  if (!cfg.lenderDir) throw new Error('lenderDir is not configured, so nothing can be run on the lender');
+  const lines = runOnHost(cfg.environment, `path:${cfg.lenderDir}`, pausePs(action, all), { title: `ram-borrower ${action}` });
+  const text = lines.join('').replace(/\s*\r?\n\s*/g, '');
+  const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
+  return { ...(json ? JSON.parse(json) : { action }), jobs: jobs.map((j) => j.id) };
 }
 
 function probeLender(cfg, { fresh = false } = {}) {
@@ -482,8 +556,10 @@ function cmdConfig() {
   if (args['lender-dir']) patch.lenderDir = args['lender-dir'];
   if (args['lender-probe']) patch.lenderProbe = args['lender-probe'];
   if (args['lender-check']) patch.lenderCheck = !/^(off|false|no|0)$/i.test(args['lender-check']);
-  for (const [flag, key] of Object.entries({ 'probe-interval': 'probeIntervalSec', 'probe-change-pct': 'probeChangePct', 'probe-cache-minutes': 'probeCacheMinutes' }))
+  for (const [flag, key] of Object.entries({ 'probe-interval': 'probeIntervalSec', 'probe-change-pct': 'probeChangePct', 'probe-cache-minutes': 'probeCacheMinutes',
+    'input-idle-sec': 'inputIdleSec', 'watch-every': 'watchEverySec', 'watch-probe-interval': 'watchProbeIntervalSec', 'resume-after': 'resumeAfterIdleChecks' }))
     if (args[flag] !== undefined) patch[key] = Number(args[flag]);
+  if (args.watch) patch.watch = !/^(off|false|no|0)$/i.test(args.watch);
   const num = (v) => (v === 'auto' ? 'auto' : v === 'none' ? null : Number(v));
   const nums = { 'min-free-gb': 'minFreeGB', 'min-free-pct': 'minFreePct', 'agent-gb': 'agentGB', 'agent-commit-gb': 'agentCommitGB',
     'commit-reserve-gb': 'commitReserveGB', 'max-agents-local': 'maxAgentsLocal', 'max-agents-remote': 'maxAgentsRemote', 'ramp-minutes': 'rampMinutes' };
@@ -633,7 +709,13 @@ function cmdStart() {
     runId: deepPick(receipt, ['run_id', 'runId']),
     worktree: deepPick(receipt, ['workspace', 'worktreeId', 'worktree_id', 'worktreePath']),
     branch: deepPick(receipt, ['branch', 'branchName']),
+    // Who to tell when the watcher pauses or resumes this job.
+    callerTerminal: process.env.ORCA_TERMINAL_HANDLE || undefined,
+    callerWorktree: process.env.ORCA_WORKTREE_ID || undefined,
+    // The user OK'd borrowing a lender that looked in use, so the watcher must not pause it.
+    lenderOk: (d.where === 'remote' && args['lender-ok']) || undefined,
   });
+  const watcher = d.where === 'remote' && cfg.watch ? ensureWatcher() : null;
 
   const out = {
     ok: true,
@@ -641,9 +723,11 @@ function cmdStart() {
     reason: d.reason,
     warnings,
     lender: lender || undefined,
+    watcher: watcher || undefined,
     job,
     receipt,
     next: 'End your turn now. Orca wakes you with the worker_done report. ' +
+      (d.where === 'remote' && cfg.watch ? `A watcher checks ${cfg.environment} every ${cfg.watchEverySec}s and pauses this agent if someone starts using that PC (resumes when it is idle again); it tells you when it does. ` : '') +
       `Watch it any time with: borrow.mjs peek ${job.id} (add --follow to stream${d.where === 'remote' ? ', borrow.mjs diff ' + job.id + ' for its code so far' : ''}). ` +
       (d.where === 'remote'
         ? `When it reports, bring code changes here with: borrow.mjs fetch <branch from the report>, then free its RAM on ${cfg.environment} with: borrow.mjs release ${job.id}`
@@ -704,6 +788,137 @@ function cmdPeek() {
     cursor = r.cursor || cursor;
   }
   console.log(`--- worker ${r.status.worker}`);
+}
+
+// ---------- watcher: keep checking the lender while agents run there ----------
+
+const SETTLED = new Set(['succeeded', 'failed', 'cancelled', 'canceled', 'abandoned', 'released', 'stopped']);
+const lenderJobs = (cfg) => readJson(JOBS_FILE, []).filter((j) =>
+  j.where === 'remote' && j.environment === cfg.environment && j.dispatchId && ['started', 'paused'].includes(j.state));
+function updateJobs(ids, patch) {
+  const jobs = readJson(JOBS_FILE, []).map((j) => (ids.includes(j.id) ? { ...j, ...patch } : j));
+  writeJson(JOBS_FILE, jobs);
+}
+function watcherAlive() {
+  const w = readJson(WATCH_FILE, null);
+  if (!w) return null;
+  try { process.kill(w.pid, 0); } catch { return null; }
+  const cfg = config();
+  return Date.now() - Date.parse(w.heartbeatAt) < Math.max(5 * 60000, 4 * cfg.watchEverySec * 1000) ? w : null;
+}
+
+// Starts `borrow.mjs watch` in the background unless one is already running.
+function ensureWatcher() {
+  const alive = watcherAlive();
+  if (alive) return { running: true, pid: alive.pid, started: false };
+  fs.mkdirSync(HOME, { recursive: true });
+  const log = fs.openSync(WATCH_LOG, 'a');
+  const child = spawn(process.execPath, [process.argv[1], 'watch'], {
+    detached: true, windowsHide: true, stdio: ['ignore', log, log], env: process.env,
+  });
+  child.unref();
+  fs.closeSync(log);
+  // Claim the slot now so a parallel start doesn't launch a second watcher.
+  const now = new Date().toISOString();
+  writeJson(WATCH_FILE, { pid: child.pid, startedAt: now, heartbeatAt: now });
+  return { running: true, pid: child.pid, started: true, log: WATCH_LOG };
+}
+
+// Best effort: wake the agent that started the jobs, and flag its workspace for the user.
+function notifyCallers(jobs, subject, body) {
+  const seen = new Set();
+  for (const j of jobs) {
+    if (j.callerWorktree && !seen.has(j.callerWorktree)) {
+      seen.add(j.callerWorktree);
+      try { orca(['worktree', 'set', '--worktree', `id:${j.callerWorktree}`, '--comment', subject, '--unread']); } catch {}
+    }
+  }
+  const terminals = new Set(jobs.map((j) => j.callerTerminal).filter(Boolean));
+  for (const t of terminals) {
+    try { orca(['orchestration', 'send', '--to', t, '--type', 'status', '--subject', subject, '--body', body]); } catch {}
+  }
+}
+
+const logLine = (msg) => console.log(`${new Date().toISOString()} ${msg}`);
+
+function cmdWatch() {
+  let cfg = config();
+  if (watcherAlive() && readJson(WATCH_FILE, {}).pid !== process.pid && !args.force) return console.log('a watcher is already running');
+  const started = new Date().toISOString();
+  const beat = (extra = {}) => writeJson(WATCH_FILE, { pid: process.pid, startedAt: started, heartbeatAt: new Date().toISOString(), ...extra });
+  let idleStreak = 0;
+  logLine(`watcher started (pid ${process.pid}), checking ${cfg.environment} every ${cfg.watchEverySec}s`);
+  try {
+    for (;;) {
+      cfg = config(); // pick up config changes without a restart
+      const probeCfg = { ...cfg, probeIntervalSec: cfg.watchProbeIntervalSec };
+      beat();
+      // Drop jobs that finished.
+      for (const j of lenderJobs(cfg)) {
+        try {
+          const s = orca(['orchestration', 'worker-show', '--dispatch', j.dispatchId]).state;
+          if (SETTLED.has(s)) { updateJobs([j.id], { state: s === 'released' ? 'released' : 'finished', finishedAt: new Date().toISOString() }); logLine(`${j.id} ${s}`); }
+        } catch (e) { logLine(`${j.id}: worker-show failed: ${e.message}`); }
+      }
+      const active = lenderJobs(cfg);
+      const watched = active.filter((j) => !j.lenderOk);
+      if (!active.length) { logLine('no lender jobs left; watcher exiting'); break; }
+      if (watched.length) {
+        const r = probeLender(probeCfg, { fresh: true });
+        beat({ lastVerdict: r.verdict, lastReasons: r.reasons, lastCheckAt: new Date().toISOString() });
+        const couldNotRun = r.verdict === 'unknown' && !r.images?.length;
+        logLine(`check: ${r.verdict} (${r.reasons.join('; ')})`);
+        if (couldNotRun) logLine(`could not check ${cfg.environment}; leaving agents as they are`);
+        else if (r.verdict !== 'idle') {
+          idleStreak = 0;
+          const running = watched.filter((j) => j.state === 'started');
+          if (running.length) {
+            try {
+              const res = pauseOrResume(cfg, running, 'suspend');
+              updateJobs(running.map((j) => j.id), { state: 'paused', pausedAt: new Date().toISOString(), pausedReason: r.reasons.join('; ') });
+              const freed = res.ramBeforeMB != null ? `, freed about ${Math.max(0, res.ramBeforeMB - res.ramAfterMB)} MB of RAM` : '';
+              logLine(`paused ${running.map((j) => j.id).join(', ')} (${r.reasons.join('; ')}${freed})`);
+              notifyCallers(running, `ram-borrower: paused ${running.length} agent(s) on ${cfg.environment}: someone is using it`,
+                `${cfg.environment} looks in use (${r.reasons.join('; ')}), so ram-borrower froze ${running.map((j) => `${j.id} "${j.title}"`).join(', ')} and gave their RAM back${freed}. ` +
+                `They resume by themselves once ${cfg.environment} has been idle for ${cfg.resumeAfterIdleChecks} checks in a row. Screenshots: ${r.images.join(', ')}. ` +
+                `Tell the user. To resume now anyway: borrow.mjs resume ${running.map((j) => j.id).join(' ')}`);
+            } catch (e) { logLine(`pause failed: ${e.message}`); }
+          } else logLine(`still in use (${r.reasons.join('; ')})`);
+        } else {
+          idleStreak++;
+          const paused = watched.filter((j) => j.state === 'paused');
+          if (paused.length && idleStreak >= cfg.resumeAfterIdleChecks) {
+            try {
+              pauseOrResume(cfg, paused, 'resume');
+              updateJobs(paused.map((j) => j.id), { state: 'started', resumedAt: new Date().toISOString(), pausedReason: undefined });
+              logLine(`resumed ${paused.map((j) => j.id).join(', ')}`);
+              notifyCallers(paused, `ram-borrower: resumed ${paused.length} agent(s) on ${cfg.environment}`,
+                `${cfg.environment} has been idle for ${idleStreak} checks, so ram-borrower resumed ${paused.map((j) => `${j.id} "${j.title}"`).join(', ')}. ` +
+                'A request that was cut off by the pause may have failed once; check with borrow.mjs peek <job>.');
+            } catch (e) { logLine(`resume failed: ${e.message}`); }
+          }
+        }
+      }
+      if (args.once) break;
+      sleep(cfg.watchEverySec * 1000);
+    }
+  } finally {
+    const w = readJson(WATCH_FILE, null);
+    if (w?.pid === process.pid) fs.rmSync(WATCH_FILE, { force: true });
+  }
+}
+
+function cmdPauseResume(action) {
+  const cfg = config();
+  const refs = args._.length ? args._ : null;
+  const jobs = lenderJobs(cfg).filter((j) => (refs ? refs.includes(j.id) || refs.includes(j.dispatchId) : true))
+    .filter((j) => j.state === (action === 'suspend' ? 'started' : 'paused'));
+  if (!jobs.length) return console.log(`no ${action === 'suspend' ? 'running' : 'paused'} lender jobs${refs ? ` matching ${refs.join(', ')}` : ''}`);
+  const res = pauseOrResume(cfg, jobs, action);
+  updateJobs(jobs.map((j) => j.id), action === 'suspend'
+    ? { state: 'paused', pausedAt: new Date().toISOString(), pausedReason: 'paused by hand' }
+    : { state: 'started', resumedAt: new Date().toISOString(), pausedReason: undefined });
+  console.log(JSON.stringify({ ok: true, ...res }, null, 2));
 }
 
 // Lender workers run in a new top-level worktree, which Orca keeps open after worker_done, so
@@ -834,6 +1049,9 @@ const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low 
   borrow.mjs peek [<job>] [--follow] [--open] [--limit 60]   a worker's output, live (--open shows it in Orca)
   borrow.mjs diff [<job>] [--full]          a worker's code changes so far, read from its worktree
   borrow.mjs release [<job>...]             close a finished lender worker's session to free its RAM
+  borrow.mjs watch [--once]                 keep checking the lender; pause its agents while someone uses it
+                                            (start launches this in the background; log: ${WATCH_LOG})
+  borrow.mjs pause [<job>...] / resume [<job>...]   freeze/unfreeze lender agents by hand
   borrow.mjs doctor [--json]                check the link to the lender: latency, live streaming, probe
   borrow.mjs fetch <branch> [--merge] [--path <repo>]
   borrow.mjs jobs [--limit 10] [--json]
@@ -847,7 +1065,8 @@ config: ${CONFIG_FILE}`;
 
 try {
   ({ status: cmdStatus, pair: cmdPair, start: cmdStart, run: cmdStart, fetch: cmdFetch, jobs: cmdJobs, config: cmdConfig,
-    probe: cmdProbe, peek: cmdPeek, diff: cmdDiff, doctor: cmdDoctor, release: cmdRelease }[cmd]
+    probe: cmdProbe, peek: cmdPeek, diff: cmdDiff, doctor: cmdDoctor, release: cmdRelease,
+    watch: cmdWatch, pause: () => cmdPauseResume('suspend'), resume: () => cmdPauseResume('resume') }[cmd]
     || (() => console.log(HELP)))();
 } catch (e) {
   fail(e.message);
