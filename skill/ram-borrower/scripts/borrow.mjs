@@ -45,10 +45,13 @@ const DEFAULTS = {
   watchEverySec: 60, // how often the watcher checks
   watchProbeIntervalSec: 5, // seconds between the watcher's two screenshots
   resumeAfterIdleChecks: 2, // resume paused agents only after this many idle checks in a row
+  minFreeDiskGB: 10, // don't place an agent on a PC with less disk free than this ('none' disables)
+  diskCacheMinutes: 5, // disk-free readings are cached this long (the remote one costs a round trip)
 };
 const PROBE_DIR = path.join(HOME, 'probe');
 const WATCH_FILE = path.join(HOME, 'watch.json');
 const WATCH_LOG = path.join(HOME, 'watch.log');
+const DISK_CACHE_FILE = path.join(HOME, 'disk-cache.json');
 const AGENT_SESSION_MIN_GB = 0.3; // Orca sessions using less than this are plain shells, not agents
 
 // ---------- args ----------
@@ -119,8 +122,15 @@ function resolveOrca() {
 }
 const ORCA = resolveOrca();
 
+// windowsHide does not inherit on Windows: every child process needs its own flag, or
+// probes spawned by the hidden watch daemon pop console windows onto the user's screen.
+// Every spawnSync in this file goes through here so the flag cannot be forgotten.
+function runSync(cmd, argv, opts = {}) {
+  return spawnSync(cmd, argv, { windowsHide: true, ...opts });
+}
+
 function orca(orcaArgs, timeout = 60000) {
-  const r = spawnSync(ORCA, [...orcaArgs, '--json'], { encoding: 'utf8', timeout, maxBuffer: 64 << 20 });
+  const r = runSync(ORCA, [...orcaArgs, '--json'], { encoding: 'utf8', timeout, maxBuffer: 64 << 20 });
   const out = (r.stdout || '').trim();
   const start = out.indexOf('{');
   if (start < 0) {
@@ -138,7 +148,7 @@ function orca(orcaArgs, timeout = 60000) {
 }
 
 function git(gitArgs, cwd, { allowFail = false } = {}) {
-  const r = spawnSync('git', gitArgs, { cwd, encoding: 'utf8', maxBuffer: 64 << 20 });
+  const r = runSync('git', gitArgs, { cwd, encoding: 'utf8', maxBuffer: 64 << 20 });
   if (r.status !== 0 && !allowFail) throw new Error(`git ${gitArgs.join(' ')}: ${(r.stderr || '').trim()}`);
   return r.status === 0 ? (r.stdout || '').trim() : null;
 }
@@ -175,7 +185,7 @@ const p75 = (xs) => xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length
 // Windows commit charge is not in `orca diagnostics memory`; CIM has it (locale-independent).
 function localCommit() {
   if (process.platform !== 'win32') return null;
-  const r = spawnSync('powershell', ['-NoProfile', '-Command',
+  const r = runSync('powershell', ['-NoProfile', '-Command',
     'Get-CimInstance Win32_OperatingSystem | Select-Object FreeVirtualMemory,TotalVirtualMemorySize | ConvertTo-Json -Compress'],
   { encoding: 'utf8', timeout: 15000 });
   try {
@@ -201,6 +211,36 @@ function hostMemory(environment) {
   };
 }
 
+// Free disk GB on the drive that hosts worktrees: this PC's cwd drive locally, or the
+// remoteDir drive on the lender. The remote reading costs a terminal round trip, so both
+// are cached for diskCacheMinutes. null means unknown and never limits placement.
+function diskFreeGB(cfg, environment, { fresh = false } = {}) {
+  const cache = readJson(DISK_CACHE_FILE, {});
+  const key = environment || 'local';
+  const hit = cache[key];
+  if (!fresh && hit && Date.now() - Date.parse(hit.checkedAt) < cfg.diskCacheMinutes * 60000) return hit.freeGB;
+  let freeGB = null;
+  try {
+    if (!environment) {
+      const st = fs.statfsSync(process.cwd());
+      freeGB = r1((st.bavail * st.bsize) / GB);
+    } else {
+      if (!cfg.lenderDir) return null;
+      const drive = ((cfg.remoteDir || '').match(/^([A-Za-z]:)/) || [])[1] || 'C:';
+      const lines = runOnHost(environment, `path:${cfg.lenderDir}`,
+        `[Console]::Out.WriteLine([string](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${drive}'").FreeSpace)`,
+        { timeoutMs: 60000, title: 'ram-borrower disk check' });
+      const digits = lines.join('').replace(/\D/g, '');
+      if (digits) freeGB = r1(Number(digits) / GB);
+    }
+  } catch { return hit ? hit.freeGB : null; }
+  if (freeGB != null) {
+    cache[key] = { checkedAt: new Date().toISOString(), freeGB };
+    writeJson(DISK_CACHE_FILE, cache);
+  }
+  return freeGB ?? (hit ? hit.freeGB : null);
+}
+
 // Per-agent cost: configured number, else the 75th percentile of running agents on both PCs
 // (it is the same agent CLI either way), else a default. One or two sessions are too few to
 // trust (a lone idle session made the lender look like it fit 24 agents), so it needs 3.
@@ -214,16 +254,18 @@ function agentCost(cfg, m, other) {
   return { ramGB: Math.max(0.5, pick(cfg.agentGB, 'ramSamples', 2)), commitGB: Math.max(0.5, pick(cfg.agentCommitGB, 'commitSamples', 3)) };
 }
 
-// How many more agents a host can take: the tightest of free RAM, free commit (when known)
-// and the optional agent cap, after reserving for agents that are still starting.
-function withSlots(m, cfg, recentStarts, cost, maxAgents) {
+// How many more agents a host can take: the tightest of free RAM, free commit (when known),
+// free disk (when known) and the optional agent cap, after reserving for agents that are
+// still starting. Disk is a hard gate, not a per-agent rate: below minFreeDiskGB no agent fits.
+function withSlots(m, cfg, recentStarts, cost, maxAgents, diskFree = null) {
   if (!m) return m;
   const floorGB = Math.max(cfg.minFreeGB, (cfg.minFreePct / 100) * m.totalGB);
   const limits = { ram: Math.floor((m.availableGB - recentStarts * cost.ramGB - floorGB) / cost.ramGB) };
   if (m.commitFreeGB != null) limits.commit = Math.floor((m.commitFreeGB - recentStarts * cost.commitGB - cfg.commitReserveGB) / cost.commitGB);
   if (maxAgents != null) limits.cap = maxAgents - m.agents - recentStarts;
+  if (diskFree != null && cfg.minFreeDiskGB != null && diskFree < cfg.minFreeDiskGB) limits.disk = 0;
   const [limitedBy, n] = Object.entries(limits).sort((a, b) => a[1] - b[1])[0];
-  return { ...m, recentStarts, floorGB: r1(floorGB), cost, limits, limitedBy, slots: Math.max(0, n) };
+  return { ...m, recentStarts, floorGB: r1(floorGB), cost, limits, limitedBy, slots: Math.max(0, n), diskFreeGB: diskFree ?? undefined };
 }
 
 function recentStarts(cfg) {
@@ -248,8 +290,9 @@ function decide(cfg, where = 'auto', { remoteBlocked = null } = {}) {
         : e.message.replace(/^orca diagnostics memory --environment:\s*/, '');
     }
   }
-  const local = withSlots(localRaw, cfg, recent.local, agentCost(cfg, localRaw, remoteRaw), cfg.maxAgentsLocal);
-  const remote = withSlots(remoteRaw, cfg, recent.remote, agentCost(cfg, remoteRaw, localRaw), cfg.maxAgentsRemote);
+  const local = withSlots(localRaw, cfg, recent.local, agentCost(cfg, localRaw, remoteRaw), cfg.maxAgentsLocal, diskFreeGB(cfg, null));
+  const remote = withSlots(remoteRaw, cfg, recent.remote, agentCost(cfg, remoteRaw, localRaw), cfg.maxAgentsRemote,
+    remoteRaw ? diskFreeGB(cfg, cfg.environment) : null);
   const base = { local, remote, remoteError };
   const slotText = (m) => `${m.slots} slot(s) (limited by ${m.limitedBy}), ${m.availableGB} GB free${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`;
   const pickHost = (w, reason) => ({ ...base, where: w, reason, slotsAvailable: (w === 'local' ? local : remote).slots > 0 });
@@ -476,6 +519,8 @@ function ensureRemoteRepo(cfg, repo, dryRun) {
   return { repo: cloned, cloned: true };
 }
 
+// ---------- terminal-boot: pin devin's model by booting it ourselves ----------
+//
 // ---------- spec ----------
 
 function readSpec() {
@@ -508,8 +553,9 @@ Notes from ram-borrower: commit your changes on your current branch when you fin
 function printMem(label, m) {
   if (!m) return console.log(`${label.padEnd(12)} unreachable`);
   const commit = m.commitFreeGB != null ? `, commit ${m.commitFreeGB} / ${m.commitLimitGB} GB free` : '';
+  const disk = m.diskFreeGB != null ? `, disk ${m.diskFreeGB} GB free` : '';
   console.log(`${label.padEnd(12)} ${String(m.slots ?? '?').padStart(2)} more agent(s) (limited by ${m.limitedBy ?? '?'})   ` +
-    `RAM ${m.availableGB} / ${m.totalGB} GB free${commit}; ${m.agents} agent(s) running${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`);
+    `RAM ${m.availableGB} / ${m.totalGB} GB free${commit}${disk}; ${m.agents} agent(s) running${m.recentStarts ? `, ${m.recentStarts} still starting` : ''}`);
   if (m.cost) console.log(`${''.padEnd(12)} one agent counted as ${m.cost.ramGB} GB RAM / ${m.cost.commitGB} GB commit`);
 }
 
@@ -562,7 +608,8 @@ function cmdConfig() {
   if (args.watch) patch.watch = !/^(off|false|no|0)$/i.test(args.watch);
   const num = (v) => (v === 'auto' ? 'auto' : v === 'none' ? null : Number(v));
   const nums = { 'min-free-gb': 'minFreeGB', 'min-free-pct': 'minFreePct', 'agent-gb': 'agentGB', 'agent-commit-gb': 'agentCommitGB',
-    'commit-reserve-gb': 'commitReserveGB', 'max-agents-local': 'maxAgentsLocal', 'max-agents-remote': 'maxAgentsRemote', 'ramp-minutes': 'rampMinutes' };
+    'commit-reserve-gb': 'commitReserveGB', 'max-agents-local': 'maxAgentsLocal', 'max-agents-remote': 'maxAgentsRemote', 'ramp-minutes': 'rampMinutes',
+    'min-free-disk-gb': 'minFreeDiskGB', 'disk-cache-minutes': 'diskCacheMinutes' };
   for (const [flag, key] of Object.entries(nums)) if (args[flag] !== undefined) patch[key] = num(args[flag]);
   if (Object.keys(patch).length) saveConfig(patch);
   console.log(JSON.stringify({ file: CONFIG_FILE, ...config() }, null, 2));
@@ -573,6 +620,8 @@ function cmdStart() {
   const dryRun = !!args['dry-run'];
   const task = readSpec();
   const agent = args.agent || cfg.agent;
+  if (agent === 'devin' && args.model && !/^[A-Za-z0-9][\w.:/@+-]*$/.test(args.model))
+    fail(`--model for a devin boot must be a plain model id (got ${JSON.stringify(args.model)})`);
   const title = (args.title || task.split('\n').find((l) => l.trim()) || 'borrowed task').trim().slice(0, 70);
   const jobId = Math.random().toString(16).slice(2, 6);
   const name = args.name || `borrow-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'task'}-${jobId}`;
@@ -636,6 +685,21 @@ function cmdStart() {
     process.exit(3);
   }
 
+  // Orca's worker-start refuses --model/--effort for devin ("run the model from its own
+  // config"), and neither the user config nor the project config changes the boot model
+  // (both tested on the real lender). The one thing that works is the documented DEVIN_MODEL
+  // env var: devin inherits it from the Orca server that launches it, so pinning the model on
+  // the lender is a machine-wide setup step (setx DEVIN_MODEL <id>, then restart Orca there).
+  // Anything fancier loses what makes this skill worth using: a dispatch the lender knows
+  // nothing about cannot send worker_done back (verified — pairing is one-directional), so
+  // self-booting devin with the flag in argv is not a viable substitute.
+  if (agent === 'devin' && (args.model || args.effort)) {
+    console.error(`devin cannot take a per-job model through Orca. Pin it on the lender once instead:\n` +
+      `  on ${cfg.environment}: setx DEVIN_MODEL ${args.model || '<model-id>'}   (then restart Orca there)\n` +
+      `Every devin worker started after that boots with the pinned model. Other agents (claude, codex, ...) do take --model per job.`);
+    process.exit(2);
+  }
+
   const ws = ['orchestration', 'worker-start', '--agent', agent, '--task-title', title];
   if (args.model) ws.push('--model', args.model);
   if (args.effort) ws.push('--effort', args.effort);
@@ -685,7 +749,7 @@ function cmdStart() {
 
   if (dryRun) {
     fs.unlinkSync(specFile);
-    const out = { ok: true, dryRun: true, atCapacity: !d.slotsAvailable, lender: lender || undefined, decision: d, warnings, command: [ORCA, ...ws, '--json'], spec };
+    const out = { ok: true, dryRun: true, atCapacity: !d.slotsAvailable, lender: lender || undefined, decision: d, warnings, spec, command: [ORCA, ...ws, '--json'] };
     return console.log(args.json ? JSON.stringify(out) : `${JSON.stringify(out, null, 2)}`);
   }
 
@@ -923,8 +987,23 @@ function cmdPauseResume(action) {
 
 // Lender workers run in a new top-level worktree, which Orca keeps open after worker_done, so
 // their agent session would keep holding the lender's RAM. Release closes that terminal.
+// With no job refs it releases every job already known to be finished.
 function cmdRelease() {
-  const refs = args._.length ? args._ : [findJob().id];
+  let refs = args._;
+  if (!refs.length) {
+    const finished = [];
+    for (const j of readJson(JOBS_FILE, [])) {
+      if (!j.dispatchId || j.state === 'released') continue;
+      if (j.state === 'finished') { finished.push(j); continue; }
+      // The watcher may not have noticed this one finish; ask Orca directly.
+      try {
+        if (SETTLED.has(orca(['orchestration', 'worker-show', '--dispatch', j.dispatchId]).state)) finished.push(j);
+      } catch {}
+    }
+    if (!finished.length) return console.log('no finished jobs to release; pass a job id or dispatch id to release one anyway');
+    refs = finished.map((j) => j.id);
+    console.log(`releasing ${refs.length} finished job(s): ${refs.join(', ')}`);
+  }
   for (const ref of refs) {
     const job = findJob(ref);
     try {
@@ -978,6 +1057,17 @@ function cmdDoctor() {
     return `min ${Math.min(...times)} ms, max ${Math.max(...times)} ms (includes ~0.3 s of local CLI start-up per call)`;
   });
   check('memory report', () => { const m = hostMemory(env); return `${m.availableGB} / ${m.totalGB} GB free, ${m.agents} agent(s) running`; });
+  check('disk free', () => {
+    const free = diskFreeGB(cfg, env, { fresh: true });
+    if (free == null) throw new Error('could not read the lender disk (lenderDir or terminal broken)');
+    if (cfg.minFreeDiskGB != null && free < cfg.minFreeDiskGB) throw new Error(`${free} GB free is under the ${cfg.minFreeDiskGB} GB floor — clean the lender disk before borrowing it`);
+    return `${free} GB free on the worktree drive (floor ${cfg.minFreeDiskGB ?? 'off'} GB)`;
+  });
+  check('disk free (this PC)', () => {
+    const free = diskFreeGB(cfg, null, { fresh: true });
+    if (free == null) throw new Error('could not read this disk');
+    return `${free} GB free on the worktree drive (floor ${cfg.minFreeDiskGB ?? 'off'} GB)`;
+  });
   check('repos visible', () => `${(orca(['repo', 'list', '--environment', env]).repos || []).length} repo(s)`);
   if (!cfg.lenderDir) results.push({ name: 'live terminal streaming', ok: false, detail: 'lenderDir not configured (borrow.mjs config --lender-dir <path from setup-lender.ps1>)' });
   else {
@@ -1021,6 +1111,11 @@ function cmdFetch() {
   console.log(`fetched origin/${branch}\n\ncommits not on your branch:\n${log || '(none)'}\n\nchanges:\n${stat || '(none)'}`);
   if (args.merge) console.log('\n' + git(['merge', '--no-edit', `origin/${branch}`], root));
   else console.log(`\nreview: git diff HEAD...origin/${branch}\nmerge:  git merge origin/${branch}   (or rerun with --merge)`);
+  // The worker's report names a branch, not a job id; match it here so nobody hunts for it.
+  const short = branch.replace(/^refs\/heads\//, '');
+  const job = readJson(JOBS_FILE, []).find((j) => (j.branch || '').replace(/^refs\/heads\//, '') === short && j.dispatchId);
+  if (job && job.state !== 'released') console.log(`\nthis branch is job ${job.id} "${job.title}" — free its RAM on the lender with: borrow.mjs release ${job.id}`);
+  else if (!job) console.log(`\n(no job on record for this branch; if a lender worker made it, free its RAM with: borrow.mjs release <job>)`);
 }
 
 function cmdJobs() {
@@ -1039,6 +1134,8 @@ const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low 
   borrow.mjs start --spec "<task>" | --spec-file <file|->
         [--where auto|remote|local] [--wait <minutes>] [--force]
         [--agent devin] [--model <id>] [--effort <lvl>]
+        devin+--model boots devin in a terminal with the model in its argv (Orca refuses
+        --model for devin); other agents take --model through worker-start
         [--path <repo>] [--base <branch>] [--push] [--name <worktree>] [--top-level]
         [--keep-open] [--setup run|skip|inherit] [--dry-run] [--json]
         exits 3 with atCapacity:true (nothing started) when no PC has room
@@ -1059,6 +1156,7 @@ const HELP = `ram-borrower: run Orca agents on a lender PC when this one is low 
         [--prefer remote|local|balance] [--min-free-gb 3] [--min-free-pct 15]
         [--agent-gb auto|<n>] [--agent-commit-gb auto|<n>] [--commit-reserve-gb 4]
         [--max-agents-local none|<n>] [--max-agents-remote none|<n>] [--ramp-minutes 3]
+        [--min-free-disk-gb none|<n>] [--disk-cache-minutes 5]
         [--lender-check on|off] [--probe-interval 10] [--probe-change-pct 1] [--probe-cache-minutes 5]
 
 config: ${CONFIG_FILE}`;

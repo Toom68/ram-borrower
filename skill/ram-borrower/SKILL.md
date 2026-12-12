@@ -52,6 +52,17 @@ borrow.mjs probe [--fresh]                # screenshot the lender twice, 10 s ap
 borrow.mjs peek [<job>] [--follow] [--open]  # a worker's output; --follow streams it, --open shows it in Orca
 borrow.mjs diff [<job>] [--full]          # a worker's code changes so far, read live from its worktree
 borrow.mjs release [<job>...]             # close a finished lender worker's session to free the lender's RAM
+
+Notes:
+- devin cannot take --model/--effort per job: Orca refuses launch-time model selection for
+  devin, and neither its user config nor a project .devin/config.json overrides the boot model
+  (all verified). The working pin is the DEVIN_MODEL env var, which devin inherits from the
+  Orca server that launches it: run `setx DEVIN_MODEL swe-2-1-max` on the lender once and
+  restart Orca there; every devin worker then boots with that model. Other agents (claude,
+  codex, ...) do take --model per job.
+- Placement also checks free disk on both PCs (the lender nearly died mid-build with zero
+  bytes free). Floor: `borrow.mjs config --min-free-disk-gb 10`; probe results are cached for
+  `--disk-cache-minutes` (default 5).
 borrow.mjs pause [<job>...] / resume [<job>...]  # freeze / unfreeze lender agents by hand (the watcher does this itself)
 borrow.mjs doctor                         # check the link: latency, live streaming, screenshot check
 borrow.mjs fetch <branch> [--merge]       # bring a lender worker's pushed branch here
